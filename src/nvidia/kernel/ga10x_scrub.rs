@@ -989,8 +989,9 @@ pub(crate) fn noted_len() -> usize {
 }
 
 pub(crate) fn noted_chunk(i: usize) -> (u64, u64, u32) {
-    // SAFETY: Serialized by `nv_rs_rmapi_node_lock`; `i < NOTED_LEN <= NOTED_MAX` is checked
-    // below before indexing `NOTED`.
+    // SAFETY: Serialized by `nv_rs_rmapi_node_lock`. The guard below checks `i < NOTED_LEN`,
+    // and `submit_range` maintains the bounded-publication invariant `NOTED_LEN <= NOTED_MAX`,
+    // so indexing `NOTED[i]` is in bounds.
     unsafe {
         if i >= *core::ptr::addr_of!(NOTED_LEN) {
             return (0, 0, 0);

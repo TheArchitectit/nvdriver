@@ -20,6 +20,11 @@ struct Stored {
 }
 /// Frees the storage of a system owner once only the owner's own reference
 /// is left; the OBJOS and OBJPFM owners close the same way.
+///
+/// Callers must pass the owning container's `slot` under `&mut SystemOs` or
+/// `&mut Platform` (where `*slot`, if `Some`, came from `nv_rs_clock_store_alloc`
+/// and holds an initialized `T` whose refcount starts at `1`) along with the
+/// `references` accessor for that `T`'s reference-count field.
 pub(crate) fn release<T>(
     slot: &mut Option<NonNull<T>>,
     references: fn(&T) -> &AtomicU32,
@@ -33,13 +38,16 @@ pub(crate) fn release<T>(
         return Err(-11);
     }
     // SAFETY: While `*slot` is `Some`, the owner holds a live reference count on the
-    // initialized `T` allocation, so `pointer.as_ref()` is valid for reading its refcount.
+    // initialized `T` allocation, so `pointer.as_ref()` is valid for reading the
+    // refcount field returned by `references`.
     if references(unsafe { pointer.as_ref() }).load(Ordering::Acquire) != 1 {
         return Err(-16);
     }
-    // SAFETY: Process context was checked above, the Acquire load of 1 proves no external
-    // `OsReference`/`PlatformReference` exists (and `&mut slot` prevents new ones), `pointer`
-    // came from `nv_rs_clock_store_alloc`, and `*slot` is cleared immediately on status 0.
+    // SAFETY: Process context was checked above. The caller's exclusive `&mut SystemOs` /
+    // `&mut Platform` owning `slot` prevents new external references via `reference()`,
+    // while the Acquire load of 1 from `references` proves no `OsReference` /
+    // `PlatformReference` exists to call `try_clone()`. `pointer` came from
+    // `nv_rs_clock_store_alloc`, and `*slot` is cleared immediately on status 0.
     let status = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
     if status != 0 {
         return Err(status);
