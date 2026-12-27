@@ -420,6 +420,7 @@ void disable_irq(unsigned int irq)
 {
     struct mock_irq_slot *s = find_irq_slot(irq);
     assert(s);
+    assert(s->enabled > 0);
     s->enabled--;
     mock_disable_irq_calls++;
 }
@@ -531,11 +532,12 @@ static void hal_thread(void *c, unsigned int vec)
 }
 
 static int mock_retire_calls = 0;
-static void *mock_retire_last = NULL;
+static const void *mock_retire_expected_owner = NULL;
+static bool mock_retire_owner_matched = false;
 static void mock_retire_cb(void *owner)
 {
     mock_retire_calls++;
-    mock_retire_last = owner;
+    mock_retire_owner_matched = (owner == mock_retire_expected_owner);
 }
 
 /* ---------------- Test cases ---------------- */
@@ -660,8 +662,10 @@ static void test_accounting_arm_with_and_stats_dump(void)
 
     /* Close with retire callback */
     mock_retire_calls = 0;
+    mock_retire_expected_owner = owner;
+    mock_retire_owner_matched = false;
     assert(nv_rs_irq_close_notify(owner, mock_retire_cb) == 0);
-    assert(mock_retire_calls == 1 && mock_retire_last == owner);
+    assert(mock_retire_calls == 1 && mock_retire_owner_matched);
     assert(mock_alloc_vectors_active == 0 && mock_live_allocs == 0);
     assert(mock_this_module.refcount == 0 && pci.refcount == 1);
 }
@@ -684,12 +688,15 @@ static void test_arm_rollback_and_forced_unload_teardown(void)
     mock_alloc_mode_allow = PCI_IRQ_MSIX;
     assert(nv_rs_irq_prepare(&pci, NV_RS_IRQ_MSIX, 2, &ops, &h, &owner) == 0);
     assert(mock_this_module.refcount == 0);
+    struct mock_irq_slot *s0 = find_irq_slot(100);
+    struct mock_irq_slot *s1 = find_irq_slot(101);
+    assert(s0 && s1);
 
     h.unmask_ret = -EIO;
     h.mask_ret = 0;
     mock_disable_irq_calls = 0;
     assert(nv_rs_irq_arm(owner) == -EIO);
-    assert(mock_disable_irq_calls == 2); /* rolled back cleanly */
+    assert(mock_disable_irq_calls == 2 && s0->enabled == 0 && s1->enabled == 0); /* rolled back cleanly */
 
     h.unmask_ret = -EIO;
     h.mask_ret = -EBUSY;
