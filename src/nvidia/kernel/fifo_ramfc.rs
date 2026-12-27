@@ -402,20 +402,27 @@ mod tests {
         assert_eq!(&image[0x200..0x210], &vm_words_before[0..0x10]);
         assert_eq!(&image[0x21c..0x220], &vm_words_before[0x1c..0x20]);
 
-        // Policy failure in resolve_copy_engine_runlist preserves partial RAMFC bytes, clears
-        // the previously set 0xac CE-valid bit, and leaves VM-owned words untouched.
+        // Policy failure in resolve_copy_engine_runlist commits the newly encoded partial RAMFC
+        // bytes (distinct from the prior run), clears the previously set 0xac CE-valid bit, and
+        // leaves VM-owned words untouched.
+        let mut failing_params = base_params(gpfifo_va);
+        failing_params.channel_id = 19;
+        failing_params.veid = 5;
+        failing_params.method_buffer = Some(0x0000_0002_6789_0000);
         policy.ce_runlist = Ok(NvStatus(0x56));
         assert_eq!(
-            initialize(&mut vm, &gv_lease, base_params(gpfifo_va), &mut policy),
+            initialize(&mut vm, &gv_lease, failing_params, &mut policy),
             Err(Error::Policy(fifo::Error::Executed(NvStatus(0x56))))
         );
         assert_eq!((policy.timeslice_calls, policy.ce_calls), (2, 2));
         vm.read_instance(0, &mut image).unwrap();
         assert_eq!(nv_rs_core::le::idx::u32(&image, 0x10), 0xface);
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0xe8), 7);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0xe8), 19);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0xfc), 5 << 8);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x218) & 0x3f, 5);
         assert_eq!(nv_rs_core::le::idx::u32(&image, 0xac) & 0x20000, 0);
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x220), 0x2345_0000);
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x224), 0x0000_0001);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x220), 0x6789_0000);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x224), 0x0000_0002);
         assert_eq!(&image[0x200..0x210], &vm_words_before[0..0x10]);
         assert_eq!(&image[0x21c..0x220], &vm_words_before[0x1c..0x20]);
 
@@ -425,11 +432,22 @@ mod tests {
             initialize(&mut vm, &gv_lease, base_params(gpfifo_va), &mut policy),
             Err(Error::Vm(small_vm::Error::State))
         );
-        // SAFETY: No hardware consumer exists in host mock.
-        assert_eq!(unsafe { vm.thaw_after_gpu_quiescence() }, Ok(()));
+        // SAFETY: Single-threaded host mock has no GPU hardware consumer touching the frozen VM.
+        let thawed = unsafe { vm.thaw_after_gpu_quiescence() };
+        assert_eq!(thawed, Ok(()));
         assert_eq!(vm.close(), Ok(()));
-        // SAFETY: Confirms SmallVm released all DMA allocations.
-        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        // SAFETY: `fixture_live_dma` reads a plain single-threaded test counter.
+        let live_dma = unsafe { fixture_live_dma() };
+        assert_eq!(live_dma, 0);
+    }
+
+    fn make_mem(gpu: &GpuFixture) -> MemGuard {
+        // SAFETY: Single-threaded host test owns `gpu`'s lease and matching mock PCI handle.
+        let prepared = unsafe { FifoMemory::prepare(gpu.lease(), gpu.pci, 32) };
+        MemGuard(match prepared {
+            Ok(mem) => mem,
+            Err(f) => panic!("FifoMemory::prepare failed: {:?}", f.error),
+        })
     }
 
     #[test]
@@ -440,24 +458,13 @@ mod tests {
         let other_lease = other.lease();
 
         let mut vm = VmGuard(make_vm(&gv100));
-        // SAFETY: Test owns mock GV100 GPU lease and matching PCI handle.
-        let mut memory = MemGuard(
-            match unsafe { FifoMemory::prepare(gv100.lease(), gv100.pci, 32) } {
-                Ok(mem) => mem,
-                Err(f) => panic!("FifoMemory::prepare failed: {:?}", f.error),
-            },
-        );
-        // SAFETY: Test owns mock `other` GPU lease and matching PCI handle.
-        let mut other_mem = MemGuard(
-            match unsafe { FifoMemory::prepare(other.lease(), other.pci, 32) } {
-                Ok(mem) => mem,
-                Err(f) => panic!("FifoMemory::prepare(other) failed: {:?}", f.error),
-            },
-        );
+        let mut memory = make_mem(&gv100);
+        let mut other_mem = make_mem(&other);
 
-        // Foreign GPU on VM or FifoMemory is rejected.
+        // Foreign VM (matching memory/lease on `other`) and foreign FifoMemory (matching VM/lease
+        // on `gv100`) are each rejected independently.
         assert_eq!(
-            bind_userd(&mut vm, &other_lease, &memory),
+            bind_userd(&mut vm, &other_lease, &other_mem),
             Err(Error::ForeignGpu)
         );
         assert_eq!(
