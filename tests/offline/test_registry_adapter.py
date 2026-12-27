@@ -216,8 +216,8 @@ static void test_open_and_option_parsing(void)
     assert(nv_rs_registry_close(reg) == 0);
     assert(mock_live_allocs == 0);
 
-    /* OOM during load_options (kstrdup and later entry alloc) must free context cleanly */
-    for (int fail = 2; fail <= 5; fail++) {
+    /* OOM during load_options (kstrdup and later entry allocs) must free context cleanly */
+    for (int fail = 2; fail <= 8; fail++) {
         reset_mocks();
         registry_dwords = "A=1;B=2";
         mock_alloc_fail_at = fail;
