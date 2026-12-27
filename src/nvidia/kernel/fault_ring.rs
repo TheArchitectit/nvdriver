@@ -339,6 +339,7 @@ impl<R: FaultRegisters> Backing for LinuxFaultRing<R> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
     use core::ffi::c_void;
