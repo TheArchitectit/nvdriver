@@ -4,14 +4,72 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
+import signal
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "src/nvidia/kernel/verify-object.py"
+MISSING_ARTIFACT_TIMEOUT = 30
+LIVE_VERIFY_TIMEOUT = 300
+TERM_GRACE = 5.0
+
+
+def _wait_leader_without_reap(pid: int, grace: float) -> bool:
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return True
+        if res is not None:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _stop_group(proc: subprocess.Popen[str]) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    if not _wait_leader_without_reap(proc.pid, TERM_GRACE):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=TERM_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        _stop_group(proc)
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _load_module():
@@ -163,10 +221,9 @@ class VerifyObjectTests(unittest.TestCase):
                     self.assertEqual(MOD.find_modinfo(), "/sbin/modinfo")
 
     def test_missing_artifact_returns_nonzero_cleanly(self) -> None:
-        proc = subprocess.run(
+        proc = _run_verify(
             [sys.executable, "-O", str(SCRIPT), "--object", "/nonexistent/nv-rust.o_binary"],
-            capture_output=True,
-            text=True,
+            timeout=MISSING_ARTIFACT_TIMEOUT,
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Rust object not found", proc.stderr)
@@ -174,10 +231,9 @@ class VerifyObjectTests(unittest.TestCase):
     def test_live_built_artifacts_if_present(self) -> None:
         if not (MOD.DEFAULT_OBJ.is_file() and MOD.DEFAULT_MODULE.is_file()):
             self.skipTest("kernel-open build artifacts not present")
-        proc = subprocess.run(
+        proc = _run_verify(
             [sys.executable, "-O", str(SCRIPT)],
-            capture_output=True,
-            text=True,
+            timeout=LIVE_VERIFY_TIMEOUT,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         report = json.loads(proc.stdout)
