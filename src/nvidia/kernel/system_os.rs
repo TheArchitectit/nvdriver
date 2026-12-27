@@ -156,49 +156,49 @@ mod tests {
         fn fixture_fault_cpu_live() -> u32;
     }
 
-    #[test]
-    fn construct_rejects_non_process_context_and_oom() {
-        let _restore = Restore(|| {
-            // SAFETY: Restores default host fixture state even if an assertion panics.
+    fn reset_guard() -> impl Drop {
+        Restore(|| {
+            // SAFETY: Restores default single-threaded host fixture state even if an assertion panics.
             unsafe {
                 fixture_event_process(true);
                 fixture_fault_cpu_fail_alloc(false);
                 fixture_fault_cpu_fail_free(0);
             }
-        });
+        })
+    }
+
+    #[test]
+    fn construct_rejects_non_process_context_and_oom() {
+        let _restore = reset_guard();
         let logical = NonZeroU64::new(0x0010_0000).unwrap();
 
         // Non-process context -> -11 (EAGAIN), no allocation.
-        // SAFETY: Simulates non-process context in the host fixture.
+        // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(false) };
         assert_eq!(SystemOs::construct(logical).err(), Some(-11));
-        // SAFETY: Reads live host CPU allocation counter.
-        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
-        // SAFETY: Restores process context.
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        let live = unsafe { fixture_fault_cpu_live() };
+        assert_eq!(live, 0);
+        // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(true) };
 
         // Allocator OOM -> -12 (ENOMEM), no allocation.
-        // SAFETY: Injects allocation failure in the host fixture.
+        // SAFETY: Configures the single-threaded mock CPU allocator fixture.
         unsafe { fixture_fault_cpu_fail_alloc(true) };
         assert_eq!(SystemOs::construct(logical).err(), Some(-12));
-        // SAFETY: Reads live host CPU allocation counter.
-        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        let live = unsafe { fixture_fault_cpu_live() };
+        assert_eq!(live, 0);
     }
 
     #[test]
     fn reference_try_clone_and_close_enforce_refcount_context_and_retry_semantics() {
-        let _restore = Restore(|| {
-            // SAFETY: Restores default host fixture state even if an assertion panics.
-            unsafe {
-                fixture_event_process(true);
-                fixture_fault_cpu_fail_alloc(false);
-                fixture_fault_cpu_fail_free(0);
-            }
-        });
+        let _restore = reset_guard();
         let logical = NonZeroU64::new(0x0020_1000).unwrap();
         let mut os = SystemOs::construct(logical).expect("construct SystemOs");
-        // SAFETY: Reads live host CPU allocation counter.
-        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        let live = unsafe { fixture_fault_cpu_live() };
+        assert_eq!(live, 1);
 
         let r1 = os.reference().expect("first OsReference");
         assert_eq!(r1.logical_base(), logical);
@@ -217,23 +217,26 @@ mod tests {
         drop(r2);
 
         // Non-process context blocks close() with -11 without freeing storage.
-        // SAFETY: Simulates non-process context in the host fixture.
+        // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(false) };
         assert_eq!(os.close(), Err(-11));
-        // SAFETY: Confirms allocation is retained.
-        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
-        // SAFETY: Restores process context.
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        let live = unsafe { fixture_fault_cpu_live() };
+        assert_eq!(live, 1);
+        // SAFETY: Configures the single-threaded mock process-context flag.
         unsafe { fixture_event_process(true) };
 
-        // Failed free retains storage and permits a clean retry.
-        // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
+        // Failed free retains storage, returns -11 (-EAGAIN), and permits a clean retry.
+        // SAFETY: Configures the single-threaded mock CPU allocator fixture.
         unsafe { fixture_fault_cpu_fail_free(1) };
-        assert!(os.close().is_err());
-        // SAFETY: Confirms allocation is retained until retry succeeds.
-        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        assert_eq!(os.close(), Err(-11));
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        let live = unsafe { fixture_fault_cpu_live() };
+        assert_eq!(live, 1);
         assert_eq!(os.close(), Ok(()));
-        // SAFETY: Confirms zero leaked allocations.
-        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        let live = unsafe { fixture_fault_cpu_live() };
+        assert_eq!(live, 0);
 
         // Idempotent close and post-close reference rejection (-19).
         assert_eq!(os.close(), Ok(()));
