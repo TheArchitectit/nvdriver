@@ -8,10 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_FILES = ('conftest.sh', 'nvidia/os-interface.c', 'common/inc/nv-linux.h')
@@ -53,39 +55,77 @@ DEFINES = ('NV_DOM0_KERNEL_PRESENT', 'NV_VGPU_KVM_BUILD', 'NV_DEVICE_VM_BUILD')
 CFG = ('nv_rs_vgx_dom0', 'nv_rs_vgx_kvm', 'nv_rs_vgx_device_vm')
 
 
+def _wait_leader_unreaped(pid, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return True
+        if res is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def _collect_stdout_unreaped(proc, argv, timeout):
+    deadline = time.monotonic() + timeout
+    chunks = []
+    with selectors.DefaultSelector() as sel:
+        if proc.stdout is not None:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout, output=b''.join(chunks))
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise subprocess.TimeoutExpired(argv, timeout, output=b''.join(chunks))
+            for key, _ in events:
+                data = os.read(key.fd, 65536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                else:
+                    chunks.append(data)
+    remaining = max(0.0, deadline - time.monotonic())
+    if not _wait_leader_unreaped(proc.pid, remaining):
+        raise subprocess.TimeoutExpired(argv, timeout, output=b''.join(chunks))
+    return b''.join(chunks).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+
+
 def run(argv, timeout=SUBPROCESS_TIMEOUT, **kwargs):
     proc = subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
-        text=True,
         start_new_session=True,
         **kwargs,
     )
     try:
-        stdout, _ = proc.communicate(timeout=timeout)
+        stdout = _collect_stdout_unreaped(proc, argv, timeout)
     except BaseException:
-        if proc.poll() is None:
+        try:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        if proc.poll() is None:
+            _wait_leader_unreaped(proc.pid, 5.0)
+        finally:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.poll() is None:
+            if proc.stdout is not None:
+                proc.stdout.close()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
         raise
+    if proc.stdout is not None:
+        proc.stdout.close()
+    proc.wait()
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, argv, output=stdout)
     return stdout.strip()
