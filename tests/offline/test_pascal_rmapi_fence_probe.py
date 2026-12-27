@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -49,7 +50,10 @@ static int g_open_ctl = 0;
 static int g_open_gpu = 0;
 static int g_open_map = 0;
 static int g_open_userd = 0;
-static int g_close_mock = 0;
+static int g_close_ctl = 0;
+static int g_close_gpu = 0;
+static int g_close_map = 0;
+static int g_close_userd = 0;
 static int g_mmap_calls = 0;
 static int g_munmap_calls = 0;
 static int g_free_root_calls = 0;
@@ -80,10 +84,12 @@ static void report_state(void) {
     fprintf(
         f,
         "{\"open_ctl\":%d,\"open_gpu\":%d,\"open_map\":%d,\"open_userd\":%d,"
-        "\"close_mock\":%d,\"mmap_calls\":%d,\"munmap_calls\":%d,"
+        "\"close_ctl\":%d,\"close_gpu\":%d,\"close_map\":%d,\"close_userd\":%d,"
+        "\"mmap_calls\":%d,\"munmap_calls\":%d,"
         "\"free_root_calls\":%d,\"fence_page_ok\":%d}\n",
         g_open_ctl, g_open_gpu, g_open_map, g_open_userd,
-        g_close_mock, g_mmap_calls, g_munmap_calls,
+        g_close_ctl, g_close_gpu, g_close_map, g_close_userd,
+        g_mmap_calls, g_munmap_calls,
         g_free_root_calls, g_fence_page_ok
     );
     fclose(f);
@@ -132,10 +138,10 @@ int __wrap_open(const char *path, int flags, ...) {
 }
 
 int __wrap_close(int fd) {
-    if (fd >= FD_CTL && fd <= FD_USERD) {
-        g_close_mock++;
-        return 0;
-    }
+    if (fd == FD_CTL) { g_close_ctl++; return 0; }
+    if (fd == FD_GPU) { g_close_gpu++; return 0; }
+    if (fd == FD_MAP) { g_close_map++; return 0; }
+    if (fd == FD_USERD) { g_close_userd++; return 0; }
     return __real_close(fd);
 }
 
@@ -252,6 +258,7 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
 """
 
 
+@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
 class PascalRmapiFenceProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -348,7 +355,10 @@ class PascalRmapiFenceProbeTests(unittest.TestCase):
         self.assertEqual(state["open_gpu"], 1)
         self.assertEqual(state["open_map"], 1)
         self.assertEqual(state["open_userd"], 1)
-        self.assertEqual(state["close_mock"], 4)
+        self.assertEqual(state["close_ctl"], 1)
+        self.assertEqual(state["close_gpu"], 1)
+        self.assertEqual(state["close_map"], 1)
+        self.assertEqual(state["close_userd"], 1)
         self.assertEqual(state["mmap_calls"], 2)
         self.assertEqual(state["munmap_calls"], 2)
         self.assertEqual(state["free_root_calls"], 1)
@@ -358,19 +368,28 @@ class PascalRmapiFenceProbeTests(unittest.TestCase):
         proc, state = self._run_probe(["--prepare-only", "0000:05:00.0", "0"], scenario="root_wrong_klass")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(state["free_root_calls"], 1)
-        self.assertEqual(state["close_mock"], 2)
+        self.assertEqual(state["close_ctl"], 1)
+        self.assertEqual(state["close_gpu"], 1)
+        self.assertEqual(state["close_map"], 0)
+        self.assertEqual(state["close_userd"], 0)
 
         proc, state = self._run_probe(["--prepare-only", "0000:05:00.0", "0"], scenario="bad_userd_alignment")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(state["mmap_calls"], 2)
         self.assertEqual(state["munmap_calls"], 2)
         self.assertEqual(state["free_root_calls"], 1)
-        self.assertEqual(state["close_mock"], 4)
+        self.assertEqual(state["close_ctl"], 1)
+        self.assertEqual(state["close_gpu"], 1)
+        self.assertEqual(state["close_map"], 1)
+        self.assertEqual(state["close_userd"], 1)
 
         proc, state = self._run_probe(["--prepare-only", "0000:05:00.0", "0"], scenario="free_root_fails")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(state["free_root_calls"], 1)
-        self.assertEqual(state["close_mock"], 4)
+        self.assertEqual(state["close_ctl"], 1)
+        self.assertEqual(state["close_gpu"], 1)
+        self.assertEqual(state["close_map"], 1)
+        self.assertEqual(state["close_userd"], 1)
 
 
 if __name__ == "__main__":
