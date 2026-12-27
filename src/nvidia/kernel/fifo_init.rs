@@ -313,16 +313,16 @@ mod tests {
     }
 
     struct MockScheduling {
-        events: Vec<&'static str>,
+        events: Vec<(&'static str, u32)>,
     }
 
     impl Scheduling for MockScheduling {
-        fn disable_and_wait(&mut self, _io: &mut impl RegisterIo) -> Result<(), NvStatus> {
-            self.events.push("disable");
+        fn disable_and_wait(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+            self.events.push(("disable", io.read32(0x2a0c).unwrap()));
             Ok(())
         }
-        fn enable(&mut self, _io: &mut impl RegisterIo) -> Result<(), NvStatus> {
-            self.events.push("enable");
+        fn enable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+            self.events.push(("enable", io.read32(0x2a0c).unwrap()));
             Ok(())
         }
     }
@@ -452,6 +452,8 @@ mod tests {
             assert_eq!(fixture_mmio_get(0x4212c), 1_000_000);
         }
 
+        // SAFETY: Seeds distinct pre-write value at 0x2a0c to prove write ordering.
+        unsafe { fixture_mmio_set(0x2a0c, 0x1234_5678) };
         let mut sched = MockScheduling { events: Vec::new() };
         assert_eq!(
             // SAFETY: Verifies invalid enabled+zero timeslice rejection before scheduling.
@@ -465,7 +467,10 @@ mod tests {
             unsafe { set_timeslice(&gv_lease, &mut op, &mut sched, true, 0x100) },
             Ok(())
         );
-        assert_eq!(sched.events, std::vec!["disable", "enable"]);
+        assert_eq!(
+            sched.events,
+            std::vec![("disable", 0x1234_5678), ("enable", 0x8000_0100)]
+        );
         // SAFETY: Reads back mock MMIO register 0x2a0c written by `set_timeslice`.
         assert_eq!(unsafe { fixture_mmio_get(0x2a0c) }, 0x8000_0100);
     }
