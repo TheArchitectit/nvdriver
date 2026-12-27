@@ -282,7 +282,8 @@ const _: () = assert!(core::mem::size_of::<Key>() == 16);
 mod tests {
     use super::*;
     use crate::gpu::{
-        nv_rs_gpu_mark_removed, nv_rs_gpu_prepare_owned, nv_rs_gpu_set_probe_identity, ProbeInfo,
+        nv_rs_gpu_mark_removed, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver,
+        nv_rs_gpu_set_probe_identity, ProbeInfo,
     };
     use core::mem::MaybeUninit;
     use std::boxed::Box;
@@ -387,10 +388,15 @@ mod tests {
                 // SAFETY: Marks `KernelGpu` removed before releasing its PCI backing.
                 unsafe { nv_rs_gpu_mark_removed(self.gpu_ptr()) };
             }
-            // SAFETY: `pci` was created by `fixture_pci_create` and has no remaining active refs.
-            unsafe {
+            // SAFETY: Releases the single driver reference acquired by `nv_rs_gpu_prepare_owned`,
+            // marks the PCI fixture removed, and closes it with no remaining references.
+            let close_rc = unsafe {
+                nv_rs_gpu_release_driver(self.gpu_ptr());
                 fixture_pci_remove(self.pci);
-                let _ = fixture_pci_close(self.pci);
+                fixture_pci_close(self.pci)
+            };
+            if !std::thread::panicking() {
+                assert_eq!(close_rc, 0, "fixture_pci_close failed: {close_rc}");
             }
         }
     }
