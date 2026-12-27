@@ -913,11 +913,14 @@ mod tests {
         assert_eq!(layout.address(Role::Pushbuffer), 0x0010_5000);
         assert_eq!(layout.address(Role::Gpfifo), 0x0010_6000);
 
-        // Highest base where Completion stays below 1 << 40 and all 7 pages fit within 2 MiB.
-        let top_base = ((1u64 << 40) - (1u64 << 21)) + 0x1000;
-        let top = Layout::from_base(top_base).expect("base within 40-bit completion bound");
+        // Exact highest valid base: all 7 pages fit in the final 2 MiB window below 1 << 40,
+        // while advancing by a single page crosses the 2 MiB boundary and is rejected.
+        let top_base = (1u64 << 40) - PAGE * 7;
+        let top = Layout::from_base(top_base).expect("highest valid base within 40-bit bound");
         assert_eq!(top.address(Role::Completion), top_base + PAGE * 4);
+        assert_eq!(top.address(Role::Gpfifo), (1u64 << 40) - PAGE);
         assert!(top.address(Role::Completion) < (1u64 << 40));
+        assert!(Layout::from_base(top_base + PAGE).is_err());
     }
 
     #[test]
@@ -1167,15 +1170,21 @@ mod tests {
         assert_eq!(nv_rs_core::le::idx::u32(&inst_bytes, 0), 0x1234_5678);
         assert_eq!(nv_rs_core::le::idx::u32(&inst_bytes, 4), 0x9abc_def0);
 
-        // Unfrozen VM rejects completion_word and output_word_after_release.
-        // SAFETY: Exercises unfrozen state guards.
-        unsafe {
-            assert_eq!(vm.completion_word(0xfeed_cafe), Err(Error::State));
-            assert_eq!(
-                vm.output_word_after_release(0xfeed_cafe, 0),
-                Err(Error::State)
-            );
+        fn assert_unfrozen_reads_rejected(vm: &mut SmallVm) {
+            // SAFETY: Single-threaded host unit test owns `vm` exclusively with no GPU hardware
+            // consumer; `completion_word` and `output_word_after_release` check `Phase::Frozen`
+            // before touching DMA backing memory.
+            unsafe {
+                assert_eq!(vm.completion_word(0xfeed_cafe), Err(Error::State));
+                assert_eq!(
+                    vm.output_word_after_release(0xfeed_cafe, 0),
+                    Err(Error::State)
+                );
+            }
         }
+
+        // Unfrozen VM rejects completion_word and output_word_after_release.
+        assert_unfrozen_reads_rejected(&mut vm);
 
         // Freeze pins buffers, root tables, and instance block, and blocks writable operations.
         assert_eq!(vm.freeze(), Ok(()));
@@ -1201,7 +1210,8 @@ mod tests {
         assert_eq!(vm.close(), Err(Error::State));
 
         // Frozen completion_word / output_word_after_release protocol.
-        // SAFETY: VM is frozen; host mock produces device output and release words directly.
+        // SAFETY: Single-threaded host mock owns the frozen VM and DMA backing with no concurrent
+        // GPU hardware producer.
         unsafe {
             assert_eq!(vm.completion_word(0), Err(Error::State));
             assert_eq!(vm.completion_word(0xfeed_cafe), Ok(0));
@@ -1226,7 +1236,8 @@ mod tests {
 
         // Removing the GPU rejects frozen device-word reads with Error::Gpu(-19).
         gv100.mark_removed();
-        // SAFETY: Exercises removed-GPU rejection on frozen completion and output reads.
+        // SAFETY: Single-threaded host unit test owns the frozen VM with no concurrent GPU
+        // producer; both calls check GPU removal state before reading DMA memory.
         unsafe {
             assert_eq!(vm.completion_word(0xfeed_cafe), Err(Error::Gpu(-19)));
             assert_eq!(
@@ -1236,30 +1247,25 @@ mod tests {
         }
 
         // Thaw unpins everything, restores Phase::Writable, and re-blocks frozen read methods.
-        // SAFETY: No GPU hardware consumer exists in host mock.
-        assert_eq!(unsafe { vm.thaw_after_gpu_quiescence() }, Ok(()));
+        // SAFETY: Single-threaded host mock has no GPU hardware consumer touching the frozen VM.
+        let thawed = unsafe { vm.thaw_after_gpu_quiescence() };
+        assert_eq!(thawed, Ok(()));
         assert_eq!(vm.phase(), Ok(Phase::Writable));
-        // SAFETY: Verifies thawed VM rejects completion/output reads again.
-        unsafe {
-            assert_eq!(vm.completion_word(0xfeed_cafe), Err(Error::State));
-            assert_eq!(
-                vm.output_word_after_release(0xfeed_cafe, 3),
-                Err(Error::State)
-            );
-        }
+        assert_unfrozen_reads_rejected(&mut vm);
         assert_eq!(vm.read_buffer(Role::Code, 0, &mut code_readback), Ok(()));
 
         // Close retry: failed workspace free retains workspace + GPU lease; retry completes cleanly.
-        // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
+        // SAFETY: Configures the single-threaded mock CPU allocator fixture.
         unsafe { fixture_fault_cpu_fail_free(1) };
         assert!(matches!(vm.close(), Err(Error::Gpu(_))));
         assert!(vm.matches_gpu(&gv_lease));
-        // SAFETY: Confirms workspace CPU allocation is retained until retry succeeds.
-        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        // SAFETY: `fixture_fault_cpu_live` reads a plain single-threaded test counter.
+        let live_cpu = unsafe { fixture_fault_cpu_live() };
+        assert_eq!(live_cpu, 1);
         assert_eq!(vm.close(), Ok(()));
         assert!(!vm.matches_gpu(&gv_lease));
         assert_eq!(vm.close(), Ok(()));
-        // SAFETY: Confirms zero leaked DMA or workspace CPU allocations.
+        // SAFETY: Both fixture helpers read plain single-threaded test counters.
         unsafe {
             assert_eq!(fixture_live_dma(), 0);
             assert_eq!(fixture_fault_cpu_live(), 0);
