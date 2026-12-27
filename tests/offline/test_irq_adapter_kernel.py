@@ -703,7 +703,7 @@ static void test_arm_rollback_and_forced_unload_teardown(void)
     h.mask_ret = -EBUSY;
     mock_disable_irq_calls = 0;
     assert(nv_rs_irq_arm(owner) == -EBUSY);
-    assert(mock_disable_irq_calls == 0); /* stayed armed because hardware could not be masked */
+    assert(mock_disable_irq_calls == 2 && s0->enabled == 0 && s1->enabled == 0); /* fail-closed disarm while latching mask_required */
 
     /* 2. Failed quiesce on unpinned owner acquires module pin when try_module_get succeeds. */
     mock_try_module_get_ok = true;
