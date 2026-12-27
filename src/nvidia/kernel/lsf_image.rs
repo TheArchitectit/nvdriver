@@ -188,6 +188,7 @@ mod audit {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
     use nv_rs_core::gpu::{
