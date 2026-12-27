@@ -88,13 +88,18 @@ bool nv_rs_clock_store_process_context(void)
     return mock_process_ctx;
 }
 
+static bool mock_alloc_should_fail(void)
+{
+    mock_alloc_calls++;
+    return mock_alloc_fail_at > 0 && mock_alloc_calls == mock_alloc_fail_at;
+}
+
 void *kzalloc(size_t size, unsigned int flags);
 void *kzalloc(size_t size, unsigned int flags)
 {
     void *p;
     (void)flags;
-    mock_alloc_calls++;
-    if (mock_alloc_fail_at > 0 && mock_alloc_calls == mock_alloc_fail_at)
+    if (mock_alloc_should_fail())
         return NULL;
     p = calloc(1, size ? size : 1);
     if (p)
@@ -110,8 +115,7 @@ char *kstrdup(const char *s, unsigned int flags)
     (void)flags;
     if (!s)
         return NULL;
-    mock_alloc_calls++;
-    if (mock_alloc_fail_at > 0 && mock_alloc_calls == mock_alloc_fail_at)
+    if (mock_alloc_should_fail())
         return NULL;
     len = strlen(s) + 1;
     copy = malloc(len);
@@ -262,6 +266,11 @@ static void test_write_and_read_dword_binary(void)
 
     d2 = 0x01020304;
     assert(nv_rs_registry_write(reg, true, "mykey", 1, &d2, 4) == 0);
+    assert(nv_rs_registry_read(reg, "MYKEY", &st, &val) == 0 && st == 0 && val == d2);
+
+    /* A subsequent global write must not override an existing local entry */
+    uint32_t d3 = 0x99887766u;
+    assert(nv_rs_registry_write(reg, false, "MyKey", 1, &d3, 4) == 0);
     assert(nv_rs_registry_read(reg, "MYKEY", &st, &val) == 0 && st == 0 && val == d2);
 
     /* Type-2 binary fallback (local before global, >= 4 bytes succeeds, < 4 fails with 0xffff) */
