@@ -56,13 +56,27 @@ fn classify_xid(after: &str) -> Option<FaultKind> {
     }
 }
 
+/// Normalizes PCI BDFs appearing after `PCI:` in `NVRM: Xid` and driver logs.
+/// Accepts both explicit `dddd:bb:dd.f` / `bb:dd.f` and stock/GSP-RM `dddd:bb:dd`
+/// (which omits `.0`, matching `krcReportXid_IMPL` / `gsp_xid::format_line`).
+fn normalize_xid_pci_bdf(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(bdf) = normalize_bdf(trimmed) {
+        return Some(bdf);
+    }
+    if !trimmed.contains('.') && trimmed.matches(':').count() == 2 {
+        return normalize_bdf(&format!("{trimmed}.0"));
+    }
+    None
+}
+
 fn extract_optional_pci_bdf(msg: &str) -> Option<String> {
     if let Some(rest) = msg.split("PCI:").nth(1) {
         let token = rest
             .split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
             .next()
             .unwrap_or("");
-        if let Some(bdf) = normalize_bdf(token) {
+        if let Some(bdf) = normalize_xid_pci_bdf(token) {
             return Some(bdf);
         }
     }
@@ -93,7 +107,7 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
 
     if let Some(rest) = msg.split("NVRM: Xid (PCI:").nth(1) {
         let (bdf_raw, after) = rest.split_once("):")?;
-        let bdf = normalize_bdf(bdf_raw)?;
+        let bdf = normalize_xid_pci_bdf(bdf_raw)?;
         let kind = classify_xid(after)?;
         return Some(FaultEvent {
             bdf: Some(bdf),
@@ -181,33 +195,59 @@ impl KmsgTail {
 
     /// Drains all currently queued `/dev/kmsg` records without blocking.
     pub fn drain_events(&mut self) -> Vec<FaultEvent> {
-        let mut events = Vec::new();
-        let mut buf = [0u8; 4096];
-        for _ in 0..256 {
-            match self.file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Ok(line) = std::str::from_utf8(&buf[..n]) {
-                        if let Some(ev) = parse_kmsg_line(line) {
-                            events.push(ev);
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.raw_os_error() == Some(32) => {
-                    // EPIPE: ring buffer wrapped; kernel automatically advances cursor on next read.
-                    continue;
-                }
-                Err(_) => break,
-            }
-        }
-        events
+        drain_events_from(&mut self.file)
     }
+}
+
+fn drain_events_from<R: Read>(reader: &mut R) -> Vec<FaultEvent> {
+    let mut events = Vec::new();
+    let mut buf = [0u8; 4096];
+    for _ in 0..256 {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let line = String::from_utf8_lossy(&buf[..n]);
+                if let Some(ev) = parse_kmsg_line(&line) {
+                    events.push(ev);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || e.kind() == io::ErrorKind::BrokenPipe =>
+            {
+                // EINTR: retry interrupted read; EPIPE: ring buffer wrapped and the kernel
+                // automatically advances the cursor on the next read.
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    events
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedReader {
+        steps: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Some(Err(e)) => Err(e),
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_sm_ecc_xid48_and_xid13() {
@@ -231,6 +271,42 @@ mod tests {
                 kmsg_ts_us: Some(144_052_001),
                 kind: FaultKind::SmFault { xid: 13 },
             })
+        );
+    }
+
+    #[test]
+    fn parses_stock_gsp_xid_without_function_suffix() {
+        let line13 = "3,1206,144052002,-;NVRM: Xid (PCI:0000:01:00): 13, pid=3730, name=cuda-soak-fault, Graphics Exception";
+        assert_eq!(
+            parse_kmsg_line(line13),
+            Some(FaultEvent {
+                bdf: Some("0000:01:00.0".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(144_052_002),
+                kind: FaultKind::SmFault { xid: 13 },
+            })
+        );
+
+        let line48_hbm =
+            "3,1207,144052003,-;NVRM: Xid (PCI:0001:81:00): 48, An uncorrectable DBE has been detected";
+        assert_eq!(
+            parse_kmsg_line(line48_hbm),
+            Some(FaultEvent {
+                bdf: Some("0001:81:00.0".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(144_052_003),
+                kind: FaultKind::HbmEccXid { xid: 48 },
+            })
+        );
+
+        // Out-of-range PCI device number (>31) and bad function (>7) are still rejected.
+        assert_eq!(
+            parse_kmsg_line("3,1208,144052004,-;NVRM: Xid (PCI:0000:01:20): 13, bad dev"),
+            None
+        );
+        assert_eq!(
+            parse_kmsg_line("3,1209,144052005,-;NVRM: Xid (PCI:0000:01:00.8): 13, bad func"),
+            None
         );
     }
 
@@ -295,6 +371,43 @@ mod tests {
                 kmsg_ts_us: Some(5002),
                 kind: FaultKind::HbmLockFailed { ndiv: 82 },
             })
+        );
+    }
+
+    #[test]
+    fn drain_events_handles_eintr_epipe_and_non_utf8_records() {
+        let mut raw_non_utf8 =
+            b"3,200,9001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=bad\xffname, ExDetail 0x1"
+                .to_vec();
+        raw_non_utf8.push(b'\n');
+
+        let mut reader = ScriptedReader {
+            steps: VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                Ok(raw_non_utf8),
+                Ok(b"3,201,9002,-;NVRM: Xid (PCI:0000:b3:00.0): 63, Row remapping\n".to_vec()),
+                Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            ]),
+        };
+
+        let events = drain_events_from(&mut reader);
+        assert_eq!(
+            events,
+            vec![
+                FaultEvent {
+                    bdf: Some("0000:81:00.0".into()),
+                    gpu_id: None,
+                    kmsg_ts_us: Some(9001),
+                    kind: FaultKind::SmFault { xid: 48 },
+                },
+                FaultEvent {
+                    bdf: Some("0000:b3:00.0".into()),
+                    gpu_id: None,
+                    kmsg_ts_us: Some(9002),
+                    kind: FaultKind::HbmEccXid { xid: 63 },
+                },
+            ]
         );
     }
 }
