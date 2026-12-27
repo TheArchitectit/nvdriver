@@ -463,12 +463,16 @@ mod tests {
 
         // Top two bits of index are masked off when publishing GET.
         assert_eq!(regs.publish_get(0xc000_0042), Ok(()));
-        assert_eq!(regs.io.writes, [(0x101e2c, 0x42)]);
+        assert_eq!(regs.publish_get(0xffff_ffff), Ok(()));
+        assert_eq!(regs.io.writes, [(0x101e2c, 0x42), (0x101e2c, 0x3fff_ffff)]);
 
         regs.io.fail_write = Some(INVALID_STATE);
         assert_eq!(regs.publish_get(0x7), Err(INVALID_STATE));
         let io = regs.into_io();
-        assert_eq!(io.writes, [(0x101e2c, 0x42), (0x101e2c, 0x7)]);
+        assert_eq!(
+            io.writes,
+            [(0x101e2c, 0x42), (0x101e2c, 0x3fff_ffff), (0x101e2c, 0x7)]
+        );
     }
 
     #[test]
@@ -485,7 +489,8 @@ mod tests {
             assert_eq!(ring.unpublished_extent(), Err(Error::State));
             assert_eq!(ring.flush_unpublished_cpu_writes(), Err(Error::State));
             let drops = Rc::new(Cell::new(0));
-            // SAFETY: testing refusal of activation on an unallocated ring; no hardware is armed.
+            // SAFETY: single-threaded host unit test with no hardware producer/IRQ; `activate`
+            // validates ring state before exposing backing memory.
             let activate_err = unsafe { ring.activate(TrackedRegs::new(drops.clone())) };
             match activate_err {
                 Err((Error::State, regs)) => {
@@ -503,8 +508,25 @@ mod tests {
                 0
             );
             // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
-            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            let closed = unsafe { fixture_pci_close(pci) };
+            assert_eq!(closed, 0);
         }
+
+        // Exact max_entries (16 MiB) is accepted and preserves logical/backing extents.
+        let (pci_max, dma_max) = open_test_dma();
+        let mut ring_max = LinuxFaultRing::<TrackedRegs>::prepare(dma_max, max_entries)
+            .ok()
+            .expect("prepare max_entries");
+        assert_eq!(ring_max.logical_bytes(), 16 * 1024 * 1024);
+        let addr_max = ring_max.dma_address().expect("dma_address_max");
+        assert_eq!(
+            ring_max.unpublished_extent(),
+            Ok((addr_max, 16 * 1024 * 1024))
+        );
+        assert_eq!(ring_max.close_unpublished(), Ok(()));
+        // SAFETY: `pci_max` was allocated by `fixture_pci_create` and all DMA contexts are closed.
+        let closed_max = unsafe { fixture_pci_close(pci_max) };
+        assert_eq!(closed_max, 0);
 
         // 1 entry = 32 bytes logical -> rounded up to 4096 bytes DMA backing.
         let (pci, dma) = open_test_dma();
@@ -524,7 +546,8 @@ mod tests {
             0
         );
         // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
-        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        let closed = unsafe { fixture_pci_close(pci) };
+        assert_eq!(closed, 0);
 
         // 129 entries = 4128 bytes logical -> rounded up to 8192 bytes DMA backing.
         let (pci2, dma2) = open_test_dma();
@@ -536,7 +559,8 @@ mod tests {
         assert_eq!(ring2.unpublished_extent(), Ok((addr2, 8192)));
         assert_eq!(ring2.close_unpublished(), Ok(()));
         // SAFETY: `pci2` was allocated by `fixture_pci_create` and all DMA contexts are closed.
-        assert_eq!(unsafe { fixture_pci_close(pci2) }, 0);
+        let closed2 = unsafe { fixture_pci_close(pci2) };
+        assert_eq!(closed2, 0);
     }
 
     #[test]
@@ -567,8 +591,10 @@ mod tests {
 
         // Double activation returns the second register owner untouched.
         let drops2 = Rc::new(Cell::new(0));
-        // SAFETY: verifying double-activate rejection on an already active ring.
-        match unsafe { ring.activate(TrackedRegs::new(drops2.clone())) } {
+        // SAFETY: single-threaded host unit test with no hardware producer/IRQ; `activate` checks
+        // ring state before modifying ownership or exposing backing memory.
+        let double_activate = unsafe { ring.activate(TrackedRegs::new(drops2.clone())) };
+        match double_activate {
             Err((Error::State, regs2)) => {
                 assert_eq!(drops.get(), 0);
                 assert_eq!(drops2.get(), 0);
@@ -653,15 +679,18 @@ mod tests {
 
         // Reactivation is permanently forbidden once retiring.
         let drops3 = Rc::new(Cell::new(0));
-        // SAFETY: verifying retiring ring refuses reactivation.
-        match unsafe { ring.activate(TrackedRegs::new(drops3.clone())) } {
+        // SAFETY: single-threaded host unit test with no hardware producer/IRQ; `activate` checks
+        // ring state before modifying ownership or exposing backing memory.
+        let reactivate = unsafe { ring.activate(TrackedRegs::new(drops3.clone())) };
+        match reactivate {
             Err((Error::State, regs3)) => drop(regs3),
             _ => panic!("retiring ring must refuse reactivation"),
         }
         assert_eq!(drops3.get(), 1);
 
         // Retry succeeds and returns the retained register owner.
-        // SAFETY: retrying quiescence close under the same mock quiescence.
+        // SAFETY: single-threaded host unit test; no concurrent producer or IRQ accesses the mock
+        // DMA ring while quiescence close completes.
         let returned = unsafe { ring.close_after_quiescence() }
             .expect("retry close")
             .expect("returned regs");
@@ -672,18 +701,17 @@ mod tests {
         assert_eq!(drops.get(), 1);
 
         // Second quiescence close after closed returns Error::State.
-        // SAFETY: verifying already-closed ring returns Error::State.
-        assert!(matches!(
-            unsafe { ring.close_after_quiescence() },
-            Err(Error::State)
-        ));
+        // SAFETY: single-threaded host unit test with no concurrent producer/IRQ;
+        // `close_after_quiescence` checks ring state before touching hardware or DMA.
+        let second_close = unsafe { ring.close_after_quiescence() };
+        assert!(matches!(second_close, Err(Error::State)));
         assert_eq!(
             // SAFETY: `fixture_live_dma` reads a plain test counter.
             unsafe { fixture_live_dma() },
             0
         );
         // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
-        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        let closed = unsafe { fixture_pci_close(pci) };
+        assert_eq!(closed, 0);
     }
 }
-
