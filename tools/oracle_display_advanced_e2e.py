@@ -675,6 +675,29 @@ def _resolve_cargo() -> str:
     return "cargo"
 
 
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+        if proc.poll() is not None:
+            break
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=grace)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def check_e2e_boot_to_kms_rust() -> dict:
     """Execute real Rust `e2e_boot_to_kms_full_pipeline` and `advanced_display_*` tests."""
     cargo = _resolve_cargo()
@@ -699,16 +722,7 @@ def check_e2e_boot_to_kms_rust() -> dict:
     try:
         stdout, stderr = proc.communicate(timeout=CARGO_TEST_TIMEOUT)
     except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.communicate(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        _terminate_process_group(proc)
         diffs.append({"timeout_seconds": CARGO_TEST_TIMEOUT})
         return {
             "name": "e2e_boot_to_kms_rust_pipeline",
@@ -716,6 +730,9 @@ def check_e2e_boot_to_kms_rust() -> dict:
             "cases": 5,
             "diffs": diffs,
         }
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
     if proc.returncode != 0:
         diffs.append({"returncode": proc.returncode, "stderr": stderr[-500:], "stdout": stdout[-500:]})
     for must_pass in ("e2e_boot_to_kms_full_pipeline", "advanced_display_dp_mst_vrr_hdr10_and_unlocked_framelock"):
