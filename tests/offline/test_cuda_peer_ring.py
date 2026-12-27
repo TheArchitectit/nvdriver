@@ -1,13 +1,46 @@
 """Check the ring workloads against CPU implementations of their CUDA calls."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import tempfile
+from threading import current_thread, main_thread
 import unittest
 
+try:
+    from ._process_group import run_process_group
+except ImportError:
+    from _process_group import run_process_group
+
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@contextmanager
+def _termination_as_exit():
+    if current_thread() is not main_thread():
+        yield
+        return
+    installed = []
+    exiting = False
+
+    def _terminate(signum, _frame):
+        nonlocal exiting
+        if not exiting:
+            exiting = True
+            raise SystemExit(128 + signum)
+
+    try:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, _terminate)
+                installed.append(signum)
+        yield
+    finally:
+        for signum in installed:
+            signal.signal(signum, signal.SIG_DFL)
 
 
 def build_probe(directory, name):
@@ -15,12 +48,13 @@ def build_probe(directory, name):
     source = ROOT / "tools" / (name + ".c")
     stub = Path(__file__).with_name("cuda_peer_ring_stub.c")
     cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-    subprocess.run(
-        [*cc, "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
-         "-ldl", "-o", str(probe)],
-        check=True,
-        timeout=60,
-    )
+    with _termination_as_exit():
+        run_process_group(
+            [*cc, "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
+             "-ldl", "-o", str(probe)],
+            check=True,
+            timeout=60,
+        )
     return probe
 
 
