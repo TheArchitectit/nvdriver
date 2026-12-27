@@ -57,6 +57,8 @@ static int g_close_userd = 0;
 static int g_mmap_calls = 0;
 static int g_munmap_calls = 0;
 static int g_free_root_calls = 0;
+static int g_free_root_handles_ok = 0;
+static int g_unexpected_nvidia_opens = 0;
 static int g_fence_page_ok = 0;
 static int g_atexit_registered = 0;
 
@@ -86,11 +88,13 @@ static void report_state(void) {
         "{\"open_ctl\":%d,\"open_gpu\":%d,\"open_map\":%d,\"open_userd\":%d,"
         "\"close_ctl\":%d,\"close_gpu\":%d,\"close_map\":%d,\"close_userd\":%d,"
         "\"mmap_calls\":%d,\"munmap_calls\":%d,"
-        "\"free_root_calls\":%d,\"fence_page_ok\":%d}\n",
+        "\"free_root_calls\":%d,\"free_root_handles_ok\":%d,"
+        "\"unexpected_nvidia_opens\":%d,\"fence_page_ok\":%d}\n",
         g_open_ctl, g_open_gpu, g_open_map, g_open_userd,
         g_close_ctl, g_close_gpu, g_close_map, g_close_userd,
         g_mmap_calls, g_munmap_calls,
-        g_free_root_calls, g_fence_page_ok
+        g_free_root_calls, g_free_root_handles_ok,
+        g_unexpected_nvidia_opens, g_fence_page_ok
     );
     fclose(f);
 }
@@ -133,6 +137,12 @@ int __wrap_open(const char *path, int flags, ...) {
         }
         g_open_userd++;
         return FD_USERD;
+    }
+    if (path && strncmp(path, "/dev/nvidia", 11) == 0) {
+        ensure_atexit();
+        g_unexpected_nvidia_opens++;
+        errno = ENOENT;
+        return -1;
     }
     return __real_open(path, flags, mode);
 }
@@ -213,7 +223,7 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
         struct alloc *a = (struct alloc *)arg;
         a->status = 0;
         if (a->root == 0 && a->klass == 0) {
-            a->object = 0xc1d00001u;
+            a->object = strcmp(scenario(), "root_zero_handle") == 0 ? 0u : 0xc1d00001u;
             a->klass = strcmp(scenario(), "root_wrong_klass") == 0 ? 0x42u : 0x41u;
         }
         return 0;
@@ -249,6 +259,9 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
     if (req == ESC(0x29, sizeof(struct freereq))) {
         struct freereq *f = (struct freereq *)arg;
         g_free_root_calls++;
+        if (f->root == 0xc1d00001u && f->parent == 0u && f->object == 0xc1d00001u) {
+            g_free_root_handles_ok = 1;
+        }
         f->status = strcmp(scenario(), "free_root_fails") == 0 ? 0x56u : 0u;
         return 0;
     }
@@ -362,12 +375,25 @@ class PascalRmapiFenceProbeTests(unittest.TestCase):
         self.assertEqual(state["mmap_calls"], 2)
         self.assertEqual(state["munmap_calls"], 2)
         self.assertEqual(state["free_root_calls"], 1)
+        self.assertEqual(state["free_root_handles_ok"], 1)
+        self.assertEqual(state["unexpected_nvidia_opens"], 0)
         self.assertEqual(state["fence_page_ok"], 1)
 
     def test_error_paths_free_root_and_unmap_cleanly(self) -> None:
+        proc, state = self._run_probe(["--prepare-only", "0000:05:00.0", "0"], scenario="root_zero_handle")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(state["free_root_calls"], 0)
+        self.assertEqual(state["unexpected_nvidia_opens"], 0)
+        self.assertEqual(state["close_ctl"], 1)
+        self.assertEqual(state["close_gpu"], 1)
+        self.assertEqual(state["close_map"], 0)
+        self.assertEqual(state["close_userd"], 0)
+
         proc, state = self._run_probe(["--prepare-only", "0000:05:00.0", "0"], scenario="root_wrong_klass")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(state["free_root_calls"], 1)
+        self.assertEqual(state["free_root_handles_ok"], 1)
+        self.assertEqual(state["unexpected_nvidia_opens"], 0)
         self.assertEqual(state["close_ctl"], 1)
         self.assertEqual(state["close_gpu"], 1)
         self.assertEqual(state["close_map"], 0)
@@ -378,6 +404,8 @@ class PascalRmapiFenceProbeTests(unittest.TestCase):
         self.assertEqual(state["mmap_calls"], 2)
         self.assertEqual(state["munmap_calls"], 2)
         self.assertEqual(state["free_root_calls"], 1)
+        self.assertEqual(state["free_root_handles_ok"], 1)
+        self.assertEqual(state["unexpected_nvidia_opens"], 0)
         self.assertEqual(state["close_ctl"], 1)
         self.assertEqual(state["close_gpu"], 1)
         self.assertEqual(state["close_map"], 1)
@@ -386,6 +414,8 @@ class PascalRmapiFenceProbeTests(unittest.TestCase):
         proc, state = self._run_probe(["--prepare-only", "0000:05:00.0", "0"], scenario="free_root_fails")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(state["free_root_calls"], 1)
+        self.assertEqual(state["free_root_handles_ok"], 1)
+        self.assertEqual(state["unexpected_nvidia_opens"], 0)
         self.assertEqual(state["close_ctl"], 1)
         self.assertEqual(state["close_gpu"], 1)
         self.assertEqual(state["close_map"], 1)
