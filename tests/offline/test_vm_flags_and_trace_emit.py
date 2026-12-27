@@ -116,6 +116,13 @@ int main(void)
     struct vm_area_struct vma = { .vm_flags = 0x10UL, .flags = 0x20UL };
 
     nv_rs_vm_flags_set(&vma, 0x05UL);
+#if EXPECT_MODE == 1
+    CHECK(vma.flags == (0x20UL | 0x05UL));
+    CHECK(vma.vm_flags == 0x10UL);
+#else
+    CHECK(vma.vm_flags == (0x10UL | 0x05UL));
+    CHECK(vma.flags == 0x20UL);
+#endif
     nv_rs_vm_flags_clear(&vma, 0x01UL);
 
 #if EXPECT_MODE == 1
