@@ -60,19 +60,12 @@ def _communicate_without_reap(proc, input_data, timeout, *, text_mode, encoding,
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    out = _decode_stream(
-                        b"".join(out_chunks) if out_chunks is not None else None,
-                        text_mode=text_mode,
-                        encoding=encoding,
-                        errors=errors,
+                    raise subprocess.TimeoutExpired(
+                        proc.args,
+                        timeout,
+                        output=b"".join(out_chunks) if out_chunks is not None else None,
+                        stderr=b"".join(err_chunks) if err_chunks is not None else None,
                     )
-                    err = _decode_stream(
-                        b"".join(err_chunks) if err_chunks is not None else None,
-                        text_mode=text_mode,
-                        encoding=encoding,
-                        errors=errors,
-                    )
-                    raise subprocess.TimeoutExpired(proc.args, timeout, output=out, stderr=err)
             else:
                 remaining = None
 
@@ -334,6 +327,7 @@ class ArchiveBuildTests(unittest.TestCase):
                             return
                 time.sleep(0.02)
 
+        prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
         watcher = threading.Thread(target=send_interrupt_once_leader_is_zombie, daemon=True)
         watcher.start()
         try:
@@ -350,6 +344,7 @@ class ArchiveBuildTests(unittest.TestCase):
         finally:
             stop_watcher.set()
             watcher.join(timeout=2)
+            signal.signal(signal.SIGINT, prev_sigint)
         self.assertTrue(sent_sigint.is_set(), "leader did not become a zombie before timeout")
         self._assert_pid_stopped(int(child_file.read_text()))
 
