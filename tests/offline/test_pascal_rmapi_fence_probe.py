@@ -56,6 +56,8 @@ static int g_close_map = 0;
 static int g_close_userd = 0;
 static int g_mmap_calls = 0;
 static int g_munmap_calls = 0;
+static int g_munmap_cpu_calls = 0;
+static int g_munmap_userd_calls = 0;
 static int g_free_root_calls = 0;
 static int g_free_root_handles_ok = 0;
 static int g_unexpected_nvidia_opens = 0;
@@ -88,11 +90,13 @@ static void report_state(void) {
         "{\"open_ctl\":%d,\"open_gpu\":%d,\"open_map\":%d,\"open_userd\":%d,"
         "\"close_ctl\":%d,\"close_gpu\":%d,\"close_map\":%d,\"close_userd\":%d,"
         "\"mmap_calls\":%d,\"munmap_calls\":%d,"
+        "\"munmap_cpu_calls\":%d,\"munmap_userd_calls\":%d,"
         "\"free_root_calls\":%d,\"free_root_handles_ok\":%d,"
         "\"unexpected_nvidia_opens\":%d,\"fence_page_ok\":%d}\n",
         g_open_ctl, g_open_gpu, g_open_map, g_open_userd,
         g_close_ctl, g_close_gpu, g_close_map, g_close_userd,
         g_mmap_calls, g_munmap_calls,
+        g_munmap_cpu_calls, g_munmap_userd_calls,
         g_free_root_calls, g_free_root_handles_ok,
         g_unexpected_nvidia_opens, g_fence_page_ok
     );
@@ -175,6 +179,7 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 int __wrap_munmap(void *addr, size_t len) {
     if (addr == g_cpu_page) {
         g_munmap_calls++;
+        g_munmap_cpu_calls++;
         if (rd32(g_cpu_page) == 0x200100u &&
             rd32(g_cpu_page + 4) == 0x2200u &&
             rd32(g_cpu_page + 0x100) == 0x20018000u &&
@@ -186,6 +191,7 @@ int __wrap_munmap(void *addr, size_t len) {
     }
     if (addr == g_userd_page) {
         g_munmap_calls++;
+        g_munmap_userd_calls++;
         return 0;
     }
     return __real_munmap(addr, len);
@@ -374,6 +380,8 @@ class PascalRmapiFenceProbeTests(unittest.TestCase):
         self.assertEqual(state["close_userd"], 1)
         self.assertEqual(state["mmap_calls"], 2)
         self.assertEqual(state["munmap_calls"], 2)
+        self.assertEqual(state["munmap_cpu_calls"], 1)
+        self.assertEqual(state["munmap_userd_calls"], 1)
         self.assertEqual(state["free_root_calls"], 1)
         self.assertEqual(state["free_root_handles_ok"], 1)
         self.assertEqual(state["unexpected_nvidia_opens"], 0)
@@ -403,6 +411,8 @@ class PascalRmapiFenceProbeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(state["mmap_calls"], 2)
         self.assertEqual(state["munmap_calls"], 2)
+        self.assertEqual(state["munmap_cpu_calls"], 1)
+        self.assertEqual(state["munmap_userd_calls"], 1)
         self.assertEqual(state["free_root_calls"], 1)
         self.assertEqual(state["free_root_handles_ok"], 1)
         self.assertEqual(state["unexpected_nvidia_opens"], 0)
