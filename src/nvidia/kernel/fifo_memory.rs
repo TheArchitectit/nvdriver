@@ -539,6 +539,9 @@ mod tests {
         // Non-power-of-two GPFIFO entry count is rejected.
         assert_eq!(mem.configure(channel, 3), Err(Error::State));
         assert_eq!(mem.configure(channel, 16), Ok(()));
+        // Configured but unfrozen memory still rejects an in-range GP_PUT write.
+        // SAFETY: Verifies unfrozen USERD rejects an in-range write_gp_put independently of bounds.
+        assert_eq!(unsafe { mem.write_gp_put(7) }, Err(Error::State));
 
         // Verify the unpublished runlist page matches single_channel_runlist with real USERD.
         let mut actual_runlist = [0u8; 32];
@@ -579,8 +582,11 @@ mod tests {
         // SAFETY: No GPU hardware exists in host mock; backing is quiescent.
         assert_eq!(unsafe { mem.thaw_after_quiescence() }, Ok(()));
         assert!(!mem.frozen());
-        // SAFETY: Verifies thawed USERD rejects read_gp_get again.
-        assert_eq!(unsafe { mem.read_gp_get() }, Err(Error::State));
+        // SAFETY: Verifies thawed USERD rejects read_gp_get and in-range write_gp_put again.
+        unsafe {
+            assert_eq!(mem.read_gp_get(), Err(Error::State));
+            assert_eq!(mem.write_gp_put(7), Err(Error::State));
+        }
         // Confirm `write_gp_put(7)` actually persisted at `USERD_GP_PUT` in the USERD page.
         let mut gp_put_bytes = [0u8; 4];
         mem.pool
