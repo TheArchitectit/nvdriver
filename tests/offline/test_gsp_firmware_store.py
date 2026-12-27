@@ -688,10 +688,13 @@ class FirmwareStoreTests(unittest.TestCase):
         self.assertFalse(self.dest.exists())
 
     def test_directory_target_rejected_before_any_release_is_published(self):
-        versions = ("580.178.04", "620.70.06")
-        originals = [self.archive(version) for version in versions]
+        version_archives = [
+            (version, self.archive(version))
+            for version in ("580.178.04", "620.70.06")
+        ]
+        originals = [archive for _, archive in version_archives]
         updates = []
-        for version, original in zip(versions, originals, strict=True):
+        for version, original in version_archives:
             updated = self.root / ("updated-" + version)
             shutil.copytree(original, updated)
             manifest_path = updated / "manifest.json"
