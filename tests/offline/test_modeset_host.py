@@ -1577,18 +1577,16 @@ MOCK_SUPPORT_C = textwrap.dedent(
 
     /* ---- Rust NVKMS validator & state FFI mocks ---- */
     u32 nv_rs_nvkms_param_size_580(u32 cmd) {
-        switch (cmd) {
-        case 0u: return 1024u; /* ALLOC_DEVICE */
-        case 1u: return 8u;    /* FREE_DEVICE */
-        case 2u: return 128u;  /* QUERY_DISP */
-        case 32u: return 48u;  /* GET_NEXT_EVENT */
-        case 33u: return 8u;   /* DECLARE_EVENT_INTEREST */
-        case 38u: case 39u: return 8u; /* GRAB/RELEASE OWNERSHIP */
-        case 46u: return 40u;  /* ALLOC_SWAP_GROUP */
-        case 47u: return 12u;  /* FREE_SWAP_GROUP */
-        case 65u: return 8u;   /* FBCON_DISABLED */
-        default: return 64u;
-        }
+        static const u32 sizes[66] = {
+            1512u, 8u, 172u, 44u, 20u, 92u, 37160u, 720u, 640u, 171936u,
+            52u, 20u, 72u, 20u, 36u, 3112u, 20u, 152u, 16u, 16u,
+            12u, 12u, 32u, 24u, 40u, 32u, 24u, 40u, 20u, 24u,
+            16u, 32u, 48u, 8u, 8u, 32u, 24u, 1196u, 8u, 8u,
+            144u, 140u, 144u, 36u, 12u, 12u, 40u, 12u, 2568u, 1032u,
+            32u, 16u, 12u, 12u, 24u, 16u, 12u, 20u, 20u, 20u,
+            328u, 32u, 16u, 16u, 12u, 8u,
+        };
+        return cmd < 66u ? sizes[cmd] : 0u;
     }
     int nv_rs_nvkms_cmd_from_620(u32 cmd) { return cmd < 66u ? (int)cmd : -EOPNOTSUPP; }
     int nv_rs_nvkms_validate_alloc_device(u64 a, u32 s, u32 r, u32 m) { (void)a; (void)s; (void)r; (void)m; return M.force_validate_rc; }
@@ -1972,12 +1970,27 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(g_drm_remove_calls == 1);
         assert(stat_rev.fired == 1 && statm->bar1_revoked == true && statm->bar1_zap_done == true);
 
-        /* Disown sysmem & free remaining memories */
+        /* Disown sysmem, close device, verify pages remain usable across close_device, then free with dev=NULL */
+        u8 *p0 = (u8 *)page_address(sysm->pages[0]);
+        u8 *p1 = (u8 *)page_address(sysm->pages[1]);
+        assert(p0 != NULL && p1 != NULL);
+        p0[0] = 0x5au;
+        p1[PAGE_SIZE - 1] = 0xa5u;
         ops.disown_memory(dev, sysm);
         ops.free_memory(dev, statm);
         ops.free_memory(dev, dynm);
-        ops.free_memory(dev, sysm);
         ops.close_device(dev);
+
+        assert(M.total_page_allocs == 2);
+        assert(sysm->page_count == 2 && sysm->pages != NULL);
+        assert(M.page_used[sysm->pages[0] - M.pages] && M.page_used[sysm->pages[1] - M.pages]);
+        assert(((u8 *)page_address(sysm->pages[0]))[0] == 0x5au);
+        assert(((u8 *)page_address(sysm->pages[1]))[PAGE_SIZE - 1] == 0xa5u);
+        ((u8 *)page_address(sysm->pages[0]))[1] = 0x3cu;
+        assert(((u8 *)page_address(sysm->pages[0]))[1] == 0x3cu);
+
+        ops.free_memory(NULL, sysm);
+        assert(M.total_page_allocs == 0);
         ops.set_drm_callbacks(NULL);
 
         mock_modeset_module_exit();
@@ -2177,17 +2190,22 @@ TEST_HARNESS_C = textwrap.dedent(
         /* Unknown ioctl cmd -> -ENOTTY */
         assert(fops->unlocked_ioctl(&filp, 0xdeadbeefu, 0) == -ENOTTY);
 
-        /* ALLOC_DEVICE (cmd=0, 580 ABI) targeting non-zero GPU instance 1 (0x202u) */
-        u8 alloc_buf[1024];
+        /* ALLOC_DEVICE (cmd=0, 580 ABI = 1512 bytes) targeting non-zero GPU instance 1 (0x202u) */
+        u8 alloc_buf[1512];
         memset(alloc_buf, 0, sizeof(alloc_buf));
         snprintf((char *)alloc_buf, 32, "580.178.04");
         u32 req_rm_device_id = 1u;
         memcpy(alloc_buf + 32u, &req_rm_device_id, sizeof(req_rm_device_id));
         struct nv_rs_nvkms_ioctl_params ip = {
-            .cmd = 0u,
-            .size = sizeof(alloc_buf),
+            .cmd = 99u,
+            .size = 64u,
             .address = (u64)(uintptr_t)alloc_buf,
         };
+        assert(fops->unlocked_ioctl(&filp, NV_RS_NVKMS_IOCTL_IOWR, (unsigned long)(uintptr_t)&ip) == -EINVAL);
+
+        ip.cmd = 0u;
+        ip.size = sizeof(alloc_buf);
+        ip.address = (u64)(uintptr_t)alloc_buf;
         assert(fops->unlocked_ioctl(&filp, NV_RS_NVKMS_IOCTL_IOWR, (unsigned long)(uintptr_t)&ip) == 0);
         u32 *reply = (u32 *)(alloc_buf + 624u);
         u32 status = reply[0];
