@@ -4,8 +4,13 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
+import sys
 import tempfile
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from _cargo_test_runner import run_cargo_test  # noqa: E402
 
 R = Path(__file__).resolve().parents[1]
 
@@ -87,7 +92,7 @@ let mut io=Vram{events:vec![],bytes:vec![],fail:None};let f=Image::prepare(&mut 
             '[[test]]\nname="bootstrap"\npath="test.rs"\n',
             encoding='utf-8',
         )
-        subprocess.run([find_cargo(), 'test', '--manifest-path', str(d / 'Cargo.toml')], check=True)
+        run_cargo_test(find_cargo(), d / 'Cargo.toml')
     print('96 original IMEM transcripts;288 injected MMIO failures;6 packaging transaction/retention cases')
 
 

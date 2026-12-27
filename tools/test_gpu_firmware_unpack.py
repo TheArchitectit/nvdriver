@@ -2,7 +2,13 @@
 """Independent zlib + artifact firmware corpus against the production Rust decoder."""
 from pathlib import Path
 import shutil
-import tempfile, subprocess, zlib, random, json, hashlib, os
+import sys
+import tempfile, zlib, random, json, hashlib, os
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from _cargo_test_runner import run_cargo_test  # noqa: E402
 
 R = Path(__file__).resolve().parents[1]
 
@@ -117,7 +123,7 @@ fn limits()->Limits{Limits{max_output:4*1024*1024,max_blocks:10000,max_symbols:4
             + '}\n[[test]]\nname="corpus"\npath="test.rs"\n',
             encoding='utf-8',
         )
-        subprocess.run([_find_cargo(), 'test', '--manifest-path', str(d / 'Cargo.toml')], check=True)
+        run_cargo_test(_find_cargo(), d / 'Cargo.toml')
         report = {
             'production_source_sha256': hashlib.sha256((R / 'src/nvidia/src/gpu/firmware_unpack.rs').read_bytes()).hexdigest(),
             'independent_zlib_cases': 48,
