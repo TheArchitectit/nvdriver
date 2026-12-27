@@ -166,6 +166,13 @@ mod tests {
         is_write: bool,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct UserTransfer {
+        user: u64,
+        len: usize,
+        buf_offset: usize,
+    }
+
     struct MockToolsIo {
         copy_to_user_fail_at: Option<usize>,
         copy_from_user_fail_at: Option<usize>,
@@ -175,7 +182,14 @@ mod tests {
         uuid_calls: usize,
         managed_calls: usize,
         last_uuid_len: usize,
-        last_user_ptr: u64,
+        to_user: [Option<UserTransfer>; 8],
+        to_user_len: usize,
+        to_user_data: [u8; 8192],
+        to_user_data_len: usize,
+        from_user: [Option<UserTransfer>; 8],
+        from_user_len: usize,
+        written_data: [u8; 8192],
+        written_data_len: usize,
         chunks: [Option<Chunk>; 8],
         chunk_len: usize,
     }
@@ -191,7 +205,14 @@ mod tests {
                 uuid_calls: 0,
                 managed_calls: 0,
                 last_uuid_len: 0,
-                last_user_ptr: 0,
+                to_user: [None; 8],
+                to_user_len: 0,
+                to_user_data: [0; 8192],
+                to_user_data_len: 0,
+                from_user: [None; 8],
+                from_user_len: 0,
+                written_data: [0; 8192],
+                written_data_len: 0,
                 chunks: [None; 8],
                 chunk_len: 0,
             }
@@ -200,24 +221,48 @@ mod tests {
         fn total_calls(&self) -> usize {
             self.to_user_calls + self.from_user_calls + self.uuid_calls + self.managed_calls
         }
+
+        fn to_user_payload(&self, idx: usize) -> &[u8] {
+            let t = self.to_user[idx].expect("recorded copy_to_user transfer");
+            &self.to_user_data[t.buf_offset..t.buf_offset + t.len]
+        }
     }
 
     impl ToolsIo for MockToolsIo {
         fn copy_to_user(&mut self, user: u64, bytes: &[u8]) -> bool {
             self.to_user_calls += 1;
-            self.last_user_ptr = user;
-            let _ = bytes.len();
+            let buf_offset = self.to_user_data_len;
+            assert!(
+                buf_offset + bytes.len() <= self.to_user_data.len(),
+                "to_user_data buffer overflow"
+            );
+            self.to_user_data[buf_offset..buf_offset + bytes.len()].copy_from_slice(bytes);
+            self.to_user_data_len += bytes.len();
+            assert!(self.to_user_len < self.to_user.len());
+            self.to_user[self.to_user_len] = Some(UserTransfer {
+                user,
+                len: bytes.len(),
+                buf_offset,
+            });
+            self.to_user_len += 1;
             self.copy_to_user_fail_at != Some(self.to_user_calls)
         }
 
         fn copy_from_user(&mut self, bytes: &mut [u8], user: u64) -> bool {
             self.from_user_calls += 1;
-            self.last_user_ptr = user;
+            assert!(self.from_user_len < self.from_user.len());
+            self.from_user[self.from_user_len] = Some(UserTransfer {
+                user,
+                len: bytes.len(),
+                buf_offset: 0,
+            });
+            self.from_user_len += 1;
             if self.copy_from_user_fail_at == Some(self.from_user_calls) {
                 return false;
             }
+            let tag = self.from_user_calls as u8;
             for (i, b) in bytes.iter_mut().enumerate() {
-                *b = (i as u8).wrapping_add(0x40);
+                *b = (i as u8).wrapping_add(0x40).wrapping_add(tag);
             }
             true
         }
@@ -225,8 +270,8 @@ mod tests {
         fn uuid_table(&mut self, _command: u32, table: &mut [u8]) {
             self.uuid_calls += 1;
             self.last_uuid_len = table.len();
-            if let Some(first) = table.first_mut() {
-                *first = 0x99;
+            for (i, b) in table.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(5).wrapping_add(0x99);
             }
         }
 
@@ -247,9 +292,15 @@ mod tests {
                     return err;
                 }
             }
-            if !is_write {
+            if is_write {
+                let start = self.written_data_len;
+                assert!(start + bytes.len() <= self.written_data.len());
+                self.written_data[start..start + bytes.len()].copy_from_slice(bytes);
+                self.written_data_len += bytes.len();
+            } else {
+                let tag = self.managed_calls as u8;
                 for (i, b) in bytes.iter_mut().enumerate() {
-                    *b = (i as u8).wrapping_add(1);
+                    *b = (i as u8).wrapping_add(tag);
                 }
             }
             status::OK
@@ -311,19 +362,23 @@ mod tests {
         let v1_route = ioctl::route_of(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE).unwrap();
         let v2_route = ioctl::route_of(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2).unwrap();
 
-        // Non-tools command, wrong block size, and non-OK status do nothing.
+        // Non-tools command, wrong block size (with OK status), and non-OK status do nothing.
         let mut io = MockToolsIo::new();
         let mut block = [0x5au8; 64];
         let before = block;
         finish(&mut io, ioctl::UVM_INITIALIZE, &mut block, Some(&mut stage));
         assert_eq!(block, before);
+
+        let mut short_ok = [0u8; 64];
+        put32(&mut short_ok, v1_route.status, status::OK.0);
+        let short_before = short_ok;
         finish(
             &mut io,
             ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
-            &mut block[..v1_route.size - 1],
+            &mut short_ok[..v1_route.size - 1],
             Some(&mut stage),
         );
-        assert_eq!(block, before);
+        assert_eq!(short_ok, short_before);
 
         let mut err_block = [0u8; 64];
         put32(&mut err_block, v1_route.status, status::INVALID_STATE.0);
@@ -358,7 +413,7 @@ mod tests {
         assert_eq!(get32(&v1_block, v1_route.status), status::NO_MEMORY.0);
         assert_eq!(io.total_calls(), 0);
 
-        // V1 succeeds with exact V1 table size; V2 copy_to_user failure returns INVALID_ADDRESS.
+        // V1 succeeds with exact V1 table size, user pointer, and payload bytes.
         put32(&mut v1_block, v1_route.status, status::OK.0);
         finish(
             &mut io,
@@ -368,8 +423,21 @@ mod tests {
         );
         assert_eq!(get32(&v1_block, v1_route.status), status::OK.0);
         assert_eq!(io.last_uuid_len, UUID_TABLE_V1_ENTRIES * 16);
-        assert_eq!(io.last_user_ptr, 0x7000_0000);
+        assert_eq!(io.to_user_len, 1);
+        assert_eq!(
+            io.to_user[0],
+            Some(UserTransfer {
+                user: 0x7000_0000,
+                len: UUID_TABLE_V1_ENTRIES * 16,
+                buf_offset: 0,
+            })
+        );
+        let v1_payload = io.to_user_payload(0);
+        for (i, &b) in v1_payload.iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_mul(5).wrapping_add(0x99));
+        }
 
+        // V2 copy_to_user failure returns INVALID_ADDRESS after transferring full V2 payload.
         let mut io2 = MockToolsIo::new();
         io2.copy_to_user_fail_at = Some(1);
         let mut v2_block = [0u8; 64];
@@ -383,6 +451,14 @@ mod tests {
         );
         assert_eq!(get32(&v2_block, v2_route.status), status::INVALID_ADDRESS.0);
         assert_eq!(io2.last_uuid_len, UUID_TABLE_V2_ENTRIES * 16);
+        assert_eq!(
+            io2.to_user[0],
+            Some(UserTransfer {
+                user: 0x8000_0000,
+                len: UUID_TABLE_V2_ENTRIES * 16,
+                buf_offset: 0,
+            })
+        );
     }
 
     #[test]
@@ -427,6 +503,97 @@ mod tests {
                 }),
             ]
         );
+        assert_eq!(
+            &io.to_user[..io.to_user_len],
+            &[
+                Some(UserTransfer {
+                    user: 0x1000_0000,
+                    len: 0x20,
+                    buf_offset: 0,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_0020,
+                    len: 0x1000,
+                    buf_offset: 0x20,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_1020,
+                    len: 0x20,
+                    buf_offset: 0x1020,
+                }),
+            ]
+        );
+        for (chunk_idx, expected_len) in [(0usize, 0x20usize), (1, 0x1000), (2, 0x20)] {
+            let payload = io.to_user_payload(chunk_idx);
+            assert_eq!(payload.len(), expected_len);
+            let tag = (chunk_idx + 1) as u8;
+            for (i, &b) in payload.iter().enumerate() {
+                assert_eq!(b, (i as u8).wrapping_add(tag));
+            }
+        }
+
+        // Cross-page write succeeds, advancing user address and transferring exact bytes per chunk.
+        let mut io = MockToolsIo::new();
+        put64(&mut blk, 24, 0xface_0000);
+        put32(&mut blk, write_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            &mut blk[..write_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, write_route.status), status::OK.0);
+        assert_eq!(get64(&blk, 24), 0x1040);
+        assert_eq!(
+            &io.chunks[..io.chunk_len],
+            &[
+                Some(Chunk {
+                    target: 0x2fe0,
+                    len: 0x20,
+                    is_write: true,
+                }),
+                Some(Chunk {
+                    target: 0x3000,
+                    len: 0x1000,
+                    is_write: true,
+                }),
+                Some(Chunk {
+                    target: 0x4000,
+                    len: 0x20,
+                    is_write: true,
+                }),
+            ]
+        );
+        assert_eq!(
+            &io.from_user[..io.from_user_len],
+            &[
+                Some(UserTransfer {
+                    user: 0x1000_0000,
+                    len: 0x20,
+                    buf_offset: 0,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_0020,
+                    len: 0x1000,
+                    buf_offset: 0,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_1020,
+                    len: 0x20,
+                    buf_offset: 0,
+                }),
+            ]
+        );
+        assert_eq!(io.written_data_len, 0x1040);
+        for (i, &b) in io.written_data[..0x20].iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_add(0x41));
+        }
+        for (i, &b) in io.written_data[0x20..0x1020].iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_add(0x42));
+        }
+        for (i, &b) in io.written_data[0x1020..0x1040].iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_add(0x43));
+        }
 
         // Read with missing stage zeroes bytesRead and sets NO_MEMORY.
         put64(&mut blk, 24, 0x9999);
@@ -440,9 +607,10 @@ mod tests {
         assert_eq!(get64(&blk, 24), 0);
         assert_eq!(get32(&blk, read_route.status), status::NO_MEMORY.0);
 
-        // Read copy_to_user failure on chunk 2 preserves chunk 1's 0x20 bytesRead.
+        // Read copy_to_user failure on chunk 2 overwrites stale bytesRead with chunk 1's 0x20.
         let mut io = MockToolsIo::new();
         io.copy_to_user_fail_at = Some(2);
+        put64(&mut blk, 24, 0xbeef_0001);
         put32(&mut blk, read_route.status, status::OK.0);
         finish(
             &mut io,
@@ -453,9 +621,24 @@ mod tests {
         assert_eq!(get32(&blk, read_route.status), status::INVALID_ARGUMENT.0);
         assert_eq!(get64(&blk, 24), 0x20);
 
-        // Write failure in access_managed on chunk 2 preserves chunk 1's 0x20 bytesWritten.
+        // Write failure on chunk 1 zeroes stale bytesWritten and reports zero progress.
+        let mut io = MockToolsIo::new();
+        io.managed_fail_at = Some((1, status::INVALID_ADDRESS));
+        put64(&mut blk, 24, 0xbeef_0002);
+        put32(&mut blk, write_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            &mut blk[..write_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, write_route.status), status::INVALID_ADDRESS.0);
+        assert_eq!(get64(&blk, 24), 0);
+
+        // Write failure in access_managed on chunk 2 overwrites sentinel with chunk 1's 0x20.
         let mut io = MockToolsIo::new();
         io.managed_fail_at = Some((2, status::INVALID_ADDRESS));
+        put64(&mut blk, 24, 0xbeef_0003);
         put32(&mut blk, write_route.status, status::OK.0);
         finish(
             &mut io,
@@ -466,9 +649,10 @@ mod tests {
         assert_eq!(get32(&blk, write_route.status), status::INVALID_ADDRESS.0);
         assert_eq!(get64(&blk, 24), 0x20);
 
-        // Write copy_from_user failure on chunk 2 returns INVALID_ARGUMENT and keeps 0x20.
+        // Write copy_from_user failure on chunk 2 overwrites sentinel with chunk 1's 0x20.
         let mut io = MockToolsIo::new();
         io.copy_from_user_fail_at = Some(2);
+        put64(&mut blk, 24, 0xbeef_0004);
         put32(&mut blk, write_route.status, status::OK.0);
         finish(
             &mut io,
