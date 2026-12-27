@@ -1138,7 +1138,13 @@ static bool same_pci_device(const struct drm_target_info *drm, const VkPhysicalD
            drm->sysfs_parent.st_dev == pci_stat.st_dev && drm->sysfs_parent.st_ino == pci_stat.st_ino;
 }
 
-#define VK_LOAD(name) do { fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); dlclose(lib); return 1; } } while (0)
+static int fail_vulkan(void (*destroy_inst)(VkInstance, const void *), VkInstance inst, void *lib) {
+    if (inst && destroy_inst) destroy_inst(inst, NULL);
+    if (lib) dlclose(lib);
+    return 1;
+}
+
+#define VK_LOAD(name) do { fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); return fail_vulkan(NULL, NULL, lib); } } while (0)
 #define VK_CHECK(expr) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return 1; } } while (0)
 
 int main(int argc, char **argv) {
@@ -1261,8 +1267,7 @@ int main(int argc, char **argv) {
         VkResult vr = fn_vkEnumerateInstanceVersion(&loader_ver);
         if (vr != VK_SUCCESS) {
             fprintf(stderr, "FAIL fn_vkEnumerateInstanceVersion(&loader_ver) -> %d\n", vr);
-            dlclose(lib);
-            return 1;
+            return fail_vulkan(NULL, NULL, lib);
         }
     }
     // The device must be Vulkan 1.4 (checked below); the loader only needs 1.3, which is what
@@ -1270,8 +1275,7 @@ int main(int argc, char **argv) {
     if (loader_ver < VK_API_VERSION_1_3) {
         fprintf(stderr, "Vulkan loader version %u.%u.%u < 1.3.0\n",
                 (loader_ver >> 22) & 0x7f, (loader_ver >> 12) & 0x3ff, loader_ver & 0xfff);
-        dlclose(lib);
-        return 1;
+        return fail_vulkan(NULL, NULL, lib);
     }
 
     VkApplicationInfo app = {
@@ -1288,8 +1292,7 @@ int main(int argc, char **argv) {
         VkResult ir = fn_vkCreateInstance(&ici, NULL, &inst);
         if (ir != VK_SUCCESS) {
             fprintf(stderr, "FAIL fn_vkCreateInstance(&ici, NULL, &inst) -> %d\n", ir);
-            dlclose(lib);
-            return 1;
+            return fail_vulkan(NULL, NULL, lib);
         }
     }
 
@@ -1299,17 +1302,13 @@ int main(int argc, char **argv) {
         VkResult er = enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds);
         if (er != VK_SUCCESS) {
             fprintf(stderr, "FAIL enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds) -> %d\n", er);
-            fn_vkDestroyInstance(inst, NULL);
-            dlclose(lib);
-            return 1;
+            return fail_vulkan(fn_vkDestroyInstance, inst, lib);
         }
     }
     if (dev_count == 0) {
         free(pds);
         fprintf(stderr, "No Vulkan physical devices found\n");
-        fn_vkDestroyInstance(inst, NULL);
-        dlclose(lib);
-        return 1;
+        return fail_vulkan(fn_vkDestroyInstance, inst, lib);
     }
 
     VkPhysicalDevice pd = NULL, pci_match = NULL;
@@ -1325,9 +1324,7 @@ int main(int argc, char **argv) {
         if (r != VK_SUCCESS) {
             fprintf(stderr, "vkEnumerateDeviceExtensionProperties failed: %d\n", r);
             free(pds);
-            fn_vkDestroyInstance(inst, NULL);
-            dlclose(lib);
-            return 1;
+            return fail_vulkan(fn_vkDestroyInstance, inst, lib);
         }
         if (!has_drm && !has_pci) continue;
         VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {
@@ -1360,9 +1357,7 @@ int main(int argc, char **argv) {
     if (!pd) {
         fprintf(stderr, "No unique NVIDIA Vulkan 1.4+ physical device matched DRM node %lld:%lld\n",
                 (long long)drm_target.dev_major, (long long)drm_target.dev_minor);
-        fn_vkDestroyInstance(inst, NULL);
-        dlclose(lib);
-        return 1;
+        return fail_vulkan(fn_vkDestroyInstance, inst, lib);
     }
     fn_vkGetPhysicalDeviceProperties(pd, &props);
     printf("VK_DEVICE name=\"%s\" vendor=0x%04x device=0x%04x api=%u.%u.%u match=%s\n",
@@ -1378,9 +1373,7 @@ int main(int argc, char **argv) {
         VkQueueFamilyProperties *qfs = calloc(qf_count, sizeof(*qfs));
         if (!qfs) {
             fprintf(stderr, "Cannot allocate Vulkan queue family properties\n");
-            fn_vkDestroyInstance(inst, NULL);
-            dlclose(lib);
-            return 1;
+            return fail_vulkan(fn_vkDestroyInstance, inst, lib);
         }
         fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
         for (uint32_t i = 0; i < qf_count; i++) {
@@ -1397,9 +1390,7 @@ int main(int argc, char **argv) {
     }
     if (qf_idx == UINT32_MAX) {
         fprintf(stderr, "No compute queue family\n");
-        fn_vkDestroyInstance(inst, NULL);
-        dlclose(lib);
-        return 1;
+        return fail_vulkan(fn_vkDestroyInstance, inst, lib);
     }
 
     printf("VK_QUEUE family=%u graphics=%d\n", qf_idx, qf_has_graphics);
