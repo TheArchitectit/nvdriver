@@ -62,6 +62,8 @@ class TestAspmAndClockCOracleGenerators(unittest.TestCase):
                 [sys.executable, "-O", str(ROOT / rel), "--check"],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=120,
             )
             self.assertEqual(
                 proc.returncode,
