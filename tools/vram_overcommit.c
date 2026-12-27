@@ -333,24 +333,27 @@ static double rate_gbs(uint64_t bytes, double seconds)
     return seconds > 0.0 ? (double)bytes / seconds / 1e9 : 0.0;
 }
 
-static uint64_t arg_mib(const char *s)
+static uint64_t parse_u64(const char *s, int base, const char *what)
 {
     char *end;
     errno = 0;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (*s < '0' || *s > '9' || *end || errno != 0 || v > 1ull << 30 || v * MIB < MIN_CHUNK)
+    unsigned long long v = strtoull(s, &end, base);
+    if (*s < '0' || *s > '9' || *end || errno != 0)
+        DIE("bad %s: %s", what, s);
+    return v;
+}
+
+static uint64_t arg_mib(const char *s)
+{
+    uint64_t v = parse_u64(s, 10, "size");
+    if (v > 1ull << 30 || v * MIB < MIN_CHUNK)
         DIE("bad size: %s", s);
     return v * MIB;
 }
 
 static uint64_t arg_u64(const char *s)
 {
-    char *end;
-    errno = 0;
-    unsigned long long v = strtoull(s, &end, 0);
-    if (*s < '0' || *s > '9' || *end || errno != 0)
-        DIE("bad seed: %s", s);
-    return v;
+    return parse_u64(s, 0, "seed");
 }
 
 int main(int argc, char **argv)

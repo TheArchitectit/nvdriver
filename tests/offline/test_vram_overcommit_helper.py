@@ -228,10 +228,22 @@ static const unsigned char g_uuid[16] = {
 int __real_clock_gettime(clockid_t clk, struct timespec *tp);
 
 int __wrap_clock_gettime(clockid_t clk, struct timespec *tp) {
+    static int g_calls = 0;
     const char *mode = getenv("CLOCK_MODE");
     if (mode && strcmp(mode, "zero") == 0) {
         tp->tv_sec = 100;
         tp->tv_nsec = 0;
+        return 0;
+    }
+    if (mode && strcmp(mode, "mixed") == 0) {
+        /* Copy pairs: upload0=0ns, upload1=10ms, local0=0ns, local1=1ms, dl0=0ns, dl1=10ms. */
+        static const long dur_ns[] = { 0L, 10000000L, 0L, 1000000L, 0L, 10000000L };
+        int call = g_calls++;
+        int pair = call / 2;
+        int end = call % 2;
+        long delta = (pair < 6) ? dur_ns[pair] : 1000000L;
+        tp->tv_sec = 100 + pair;
+        tp->tv_nsec = end ? delta : 0L;
         return 0;
     }
     return __real_clock_gettime(clk, tp);
@@ -396,17 +408,44 @@ class VramOvercommitHelperTests(unittest.TestCase):
         self.assertEqual(checked["bad_chunks"], 0)
         self.assertEqual(checked["download_gbs"], 0.0)
 
+    def test_mixed_zero_and_positive_durations_emit_finite_rates(self) -> None:
+        proc = self._run_helper(
+            ["cuda", "-c", "2", "-l", "4", "-s", "0x2a"],
+            extra_env={"CLOCK_MODE": "mixed"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        filled = _strict_json_loads(lines[0])
+        checked = _strict_json_loads(lines[1])
+        self.assertGreater(filled["upload_gbs"], 0.0)
+        self.assertGreater(filled["local_max_gbs"], 0.0)
+        self.assertEqual(filled["local_min_gbs"], filled["local_max_gbs"])
+        self.assertEqual(filled["slow_chunks"], 0)
+        self.assertEqual(checked["bad_chunks"], 0)
+        self.assertGreater(checked["download_gbs"], 0.0)
+
     def test_invalid_seed_and_size_arguments_exit_2(self) -> None:
-        for bad_seed in ("", "-1", "+1", "abc", "12abc", "99999999999999999999999"):
+        for bad_seed in ("", "-1", "+1", "abc", "12abc", "18446744073709551616", "99999999999999999999999"):
             with self.subTest(seed=bad_seed):
                 proc = self._run_helper(["cuda", "-s", bad_seed])
                 self.assertEqual(proc.returncode, 2)
                 self.assertIn("bad seed:", proc.stderr)
 
-        for bad_chunk in ("0", "1", "3", "-2"):
-            with self.subTest(chunk=bad_chunk):
-                proc = self._run_helper(["cuda", "-c", bad_chunk])
-                self.assertEqual(proc.returncode, 2)
+        for ok_seed in ("0", "0x10", "18446744073709551615"):
+            with self.subTest(ok_seed=ok_seed):
+                proc = self._run_helper(["cuda", "-c", "2", "-l", "2", "-s", ok_seed], extra_env={"CLOCK_MODE": "zero"})
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        for flag in ("-c", "-l"):
+            for bad_size in ("", "0", "1", "-2", "2abc", "1073741825", "99999999999999999999999"):
+                with self.subTest(flag=flag, size=bad_size):
+                    proc = self._run_helper(["cuda", flag, bad_size])
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertIn("bad size:", proc.stderr)
+
+        proc = self._run_helper(["cuda", "-c", "3"])
+        self.assertEqual(proc.returncode, 2)
 
     def test_corrupted_chunk_exits_1_with_bad_chunks_count(self) -> None:
         proc = self._run_helper(
