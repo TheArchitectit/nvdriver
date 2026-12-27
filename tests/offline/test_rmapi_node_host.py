@@ -827,12 +827,14 @@ MOCK_HEADERS: dict[str, str] = {
             struct resource resource[11];
             int refs;
         };
+        #define CONFIG_PCI 1
         #define dev_is_pci(d) ((d) && (d)->bus == &pci_bus_type)
         #define to_pci_dev(d) container_of(d, struct pci_dev, dev)
         #define PCI_DEVFN(slot, func) ((((slot) & 0x1f) << 3) | ((func) & 0x07))
         #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
         #define PCI_FUNC(devfn) ((devfn) & 0x07)
         static inline bool pci_is_pcie(struct pci_dev *dev) { (void)dev; return true; }
+        static inline u64 pci_get_dsn(struct pci_dev *dev) { (void)dev; return 0ULL; }
         static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain_nr : 0; }
         static inline resource_size_t pci_resource_start(struct pci_dev *p, int bar) { return p->resource[bar].start; }
         static inline resource_size_t pci_resource_end(struct pci_dev *p, int bar) { return p->resource[bar].end; }
@@ -1105,6 +1107,20 @@ MOCK_HEADERS: dict[str, str] = {
             struct work_struct *last_queued_work;
             struct delayed_work *last_delayed_work;
             bool run_work_inline;
+
+            /* Power holds, dmabuf pin-drop & user IO mapping tracking */
+            int pci_power_holds;
+            int pci_power_get_calls;
+            int pci_power_put_calls;
+            int dmabuf_drop_pins_calls;
+            struct pci_dev *last_dmabuf_drop_pdev;
+            int vmf_insert_pfn_calls;
+            unsigned long last_vmf_pfn;
+            int unmap_mapping_range_calls;
+            bool mock_io_map_valid;
+            u64 mock_io_map_owner;
+            u64 mock_io_map_phys;
+            u64 mock_io_map_bytes;
 
             /* Pages */
             struct page pages[MOCK_MAX_PAGES];
@@ -1569,6 +1585,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.active_cdevs == 0);
         assert(M.active_misc_devs == 0);
         assert(M.active_shrinkers == 0);
+        assert(M.pci_power_holds == 0);
         assert(M.live_allocs == 0);
         assert(M.current_mm.mm_count == 0);
         assert(M.current_mm.mmap_read_locks == 0);
@@ -2160,12 +2177,18 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)vma; (void)addr; (void)pfn; return VM_FAULT_NOPAGE;
     }
     vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn, pgprot_t prot) {
-        (void)vma; (void)addr; (void)pfn; (void)prot; return VM_FAULT_NOPAGE;
+        (void)vma; (void)addr; (void)prot;
+        M.vmf_insert_pfn_calls++;
+        M.last_vmf_pfn = pfn;
+        return VM_FAULT_NOPAGE;
     }
     int vm_insert_page(struct vm_area_struct *vma, unsigned long addr, struct page *page) {
         (void)vma; (void)addr; (void)page; return 0;
     }
-    void unmap_mapping_range(struct address_space *m, loff_t h, loff_t l, int e) { (void)m; (void)h; (void)l; (void)e; }
+    void unmap_mapping_range(struct address_space *m, loff_t h, loff_t l, int e) {
+        (void)m; (void)h; (void)l; (void)e;
+        M.unmap_mapping_range_calls++;
+    }
     void zap_vma_ptes(struct vm_area_struct *vma, unsigned long addr, unsigned long size) { (void)vma; (void)addr; (void)size; }
     void vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags) { vma->vm_flags |= flags; }
     void vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags) { vma->vm_flags &= ~flags; }
@@ -2226,8 +2249,18 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar) { (void)pdev; return (int)bar; }
     bool nv_rs_pci_resizable_bar_enabled(void) { return false; }
     u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
-    int nv_rs_pci_power_get(struct nv_rs_pci *pci) { (void)pci; return 0; }
-    void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci) { (void)pci; }
+    int nv_rs_pci_power_get(struct nv_rs_pci *pci) {
+        (void)pci;
+        M.pci_power_get_calls++;
+        M.pci_power_holds++;
+        return 0;
+    }
+    void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci) {
+        (void)pci;
+        assert(M.pci_power_holds > 0);
+        M.pci_power_put_calls++;
+        M.pci_power_holds--;
+    }
     int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *pci, struct nv_rs_pci_pm_hold *hold) {
         if (hold) { hold->pci = pci; hold->active = true; }
         return 0;
@@ -2272,7 +2305,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_dmabuf_revoke_pdev(struct pci_dev *p, struct nv_rs_dmabuf_removal *r) { (void)p; (void)r; }
     void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *p) { (void)p; }
     void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *p, u64 se) { (void)p; (void)se; }
-    void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *p) { (void)p; }
+    void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *p) {
+        M.dmabuf_drop_pins_calls++;
+        M.last_dmabuf_drop_pdev = p;
+    }
     void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *r) { (void)r; }
     void nv_rs_dmabuf_flush_unpins(void) {}
 
@@ -2751,8 +2787,35 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     int nv_rs_file_map_insert_io(u64 o, u64 ip, u64 ib, u32 p, u32 c) { (void)o; (void)ip; (void)ib; (void)p; (void)c; return 0; }
     int nv_rs_file_map_insert_io_scatter(u64 o, void *sp, u64 ib, u32 p, u32 c) { (void)o; (void)sp; (void)ib; (void)p; (void)c; return 0; }
-    bool nv_rs_file_map_get(u64 o, void *out) { (void)o; (void)out; return false; }
-    bool nv_rs_file_map_take(u64 o, void *out) { (void)o; (void)out; return false; }
+    struct mock_file_map_record {
+        u64 owner;
+        void *alloc_ptr;
+        u64 page_index;
+        u64 io_phys;
+        u64 io_bytes;
+        u32 protection;
+        u32 caching;
+        bool is_io;
+    };
+    bool nv_rs_file_map_get(u64 o, void *out) {
+        if (!M.mock_io_map_valid || o == 0 || (M.mock_io_map_owner != 0 && o != M.mock_io_map_owner))
+            return false;
+        if (out) {
+            struct mock_file_map_record *rec = (struct mock_file_map_record *)out;
+            memset(rec, 0, sizeof(*rec));
+            rec->owner = o;
+            rec->io_phys = M.mock_io_map_phys;
+            rec->io_bytes = M.mock_io_map_bytes;
+            rec->is_io = true;
+        }
+        return true;
+    }
+    bool nv_rs_file_map_take(u64 o, void *out) {
+        if (!nv_rs_file_map_get(o, out))
+            return false;
+        M.mock_io_map_valid = false;
+        return true;
+    }
     void *nv_rs_file_map_remove(u64 o) { (void)o; return NULL; }
     u32 nv_rs_gpu_slot_activate(u32 m, u32 g, u64 b0, u64 b0s, u64 b1, u64 b1s) {
         (void)m; (void)g; (void)b0; (void)b0s; (void)b1; (void)b1s; M.slot_activate_calls++; return 1;
@@ -2951,13 +3014,16 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* Kernel open / close GPU (external & non-external) */
         u32 gpu_id = bdf_gpu_id(0, 0x18, 0);
+        assert(M.pci_power_holds == 0);
         assert(nv_rs_rmapi_kernel_open_gpu(gpu_id, true) == 0);
         assert(M.gpu_open_calls == 1);
+        assert(M.pci_power_holds == 1 && M.pci_power_get_calls == 1);
         assert(rctx.reads == 2); /* attach registers read on first open */
         assert(M.attach_reg_calls == 1);
         assert(owner.starts == 1);
         nv_rs_rmapi_kernel_close_gpu(gpu_id, true);
         assert(M.gpu_release_calls == 1);
+        assert(M.pci_power_holds == 0 && M.pci_power_put_calls == 1);
 
         M.fds[5] = NULL;
         assert(ctl_misc->fops->release(&ctl_ino, &ctl_file) == 0);
@@ -3031,11 +3097,16 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_rmapi_reset();
         assert(nv_rs_rmapi_node_init() == 0);
 
-        struct device gdev = { .refs = 1, .dma_mask_val = DMA_BIT_MASK(47) };
-        M.owner_pci_stub.dev = &gdev;
+        struct pci_dev gpdev;
+        memset(&gpdev, 0, sizeof(gpdev));
+        gpdev.dev.bus = &pci_bus_type;
+        gpdev.dev.refs = 1;
+        gpdev.dev.dma_mask_val = DMA_BIT_MASK(47);
+        gpdev.device = 0x1db5;
+        M.owner_pci_stub.dev = &gpdev.dev;
         struct reader_ctx rctx = { 0, 0 };
         struct nv_rs_gpu_owner owner = { .refs = 1 };
-        struct nv_rs_rmapi_gpu_desc desc = make_desc(&gdev, &rctx, &owner);
+        struct nv_rs_rmapi_gpu_desc desc = make_desc(&gpdev.dev, &rctx, &owner);
         assert(nv_rs_rmapi_node_gpu_add_desc(&desc) == 0);
         u32 gpu_id = bdf_gpu_id(0, 0x18, 0);
 
@@ -3063,13 +3134,77 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(nv_rs_rmapi_dyn_bar1_is_live(gpu_id) == false);
         nv_rs_rmapi_bar1_static_clear(gpu_id);
 
-        /* Pause/unpause & fail user mappings + drop revoked dmabuf pins */
+        /* Open GPU file, install IO mmap, and verify pause/unpause/fail fault transitions */
+        struct miscdevice *gpu_misc = NULL;
+        for (int i = 0; i < M.active_misc_devs; i++) {
+            if (strcmp(M.misc_devs[i]->name, "nvidia-rs-rmapi-gpu0") == 0)
+                gpu_misc = M.misc_devs[i];
+        }
+        assert(gpu_misc != NULL && gpu_misc->fops != NULL);
+
+        struct address_space gpu_mapping = { 0 };
+        struct inode gpu_ino = { .i_rdev = 0 };
+        struct file gpu_file = {
+            .f_inode = &gpu_ino,
+            .f_op = gpu_misc->fops,
+            .f_mapping = &gpu_mapping,
+            .private_data = gpu_misc,
+            .refs = 1,
+        };
+        assert(gpu_misc->fops->open(&gpu_ino, &gpu_file) == 0);
+
+        M.mock_io_map_valid = true;
+        M.mock_io_map_owner = 0;
+        M.mock_io_map_phys = 0xd0001000ULL;
+        M.mock_io_map_bytes = PAGE_SIZE;
+
+        struct vm_area_struct vma;
+        memset(&vma, 0, sizeof(vma));
+        vma.vm_start = 0x70000000UL;
+        vma.vm_end = 0x70000000UL + PAGE_SIZE;
+        vma.vm_flags = VM_SHARED;
+        vma.vm_file = &gpu_file;
+        assert(gpu_misc->fops->mmap(&gpu_file, &vma) == 0);
+        assert(vma.vm_ops != NULL && vma.vm_ops->fault != NULL);
+
+        struct vm_fault vmf;
+        memset(&vmf, 0, sizeof(vmf));
+        vmf.vma = &vma;
+        vmf.address = vma.vm_start;
+        vmf.pgoff = vma.vm_pgoff;
+
+        /* Normal fault inserts the BAR0 page PFN */
+        assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
+        assert(M.vmf_insert_pfn_calls == 1);
+        assert(M.last_vmf_pfn == (0xd0001000ULL >> PAGE_SHIFT));
+
+        /* Pause revokes active mapping range and suppresses PFN insertion while returning NOPAGE */
+        int unmaps_before = M.unmap_mapping_range_calls;
         nv_rs_rmapi_pause_user_mappings(gpu_id, true);
+        assert(M.unmap_mapping_range_calls == unmaps_before + 1);
+        assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
+        assert(M.vmf_insert_pfn_calls == 1);
+
+        /* Resume allows faulting the IO page back in */
         nv_rs_rmapi_pause_user_mappings(gpu_id, false);
+        assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
+        assert(M.vmf_insert_pfn_calls == 2);
+
+        /* Permanent fail causes subsequent faults to return VM_FAULT_SIGBUS */
         nv_rs_rmapi_fail_user_mappings(gpu_id);
+        assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
+        assert(M.vmf_insert_pfn_calls == 2);
+
+        /* Drop revoked dmabuf pins forwards the GPU's exact pci_dev */
+        M.dmabuf_drop_pins_calls = 0;
+        M.last_dmabuf_drop_pdev = NULL;
         nv_rs_rmapi_node_lock();
         nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id);
         nv_rs_rmapi_node_unlock();
+        assert(M.dmabuf_drop_pins_calls == 1 && M.last_dmabuf_drop_pdev == &gpdev);
+
+        assert(gpu_misc->fops->release(&gpu_ino, &gpu_file) == 0);
+        M.mock_io_map_valid = false;
 
         /* PCI DMA retire / unmap against real registered sysmem DMA mappings & UVM hooks */
         u64 alloc_tok = 0, dma_addr = 0;
@@ -3078,17 +3213,17 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(nv_rs_rmapi_os_page_dma(gpu_id, alloc_tok, 0, &dma_addr) == 0);
         assert(dma_addr != 0 && M.dma_map_page_calls == 1 && M.dma_unmap_page_calls == 0);
 
-        struct nv_rs_pci pci_stub = { .id = 1, .dev = &gdev };
+        struct nv_rs_pci pci_stub = { .id = 1, .dev = &gpdev.dev };
         nv_rs_rmapi_retire_pci_dma(&pci_stub);
-        assert(M.dma_unmap_page_calls == 1 && M.last_dma_unmap_dev == &gdev);
-        assert(M.uvm_retire_pci_dma_calls == 1 && M.last_uvm_retire_dev == &gdev);
+        assert(M.dma_unmap_page_calls == 1 && M.last_dma_unmap_dev == &gpdev.dev);
+        assert(M.uvm_retire_pci_dma_calls == 1 && M.last_uvm_retire_dev == &gpdev.dev);
 
         dma_addr = 0;
         assert(nv_rs_rmapi_os_page_dma(gpu_id, alloc_tok, 0, &dma_addr) == 0);
         assert(dma_addr != 0 && M.dma_map_page_calls == 2);
         nv_rs_rmapi_unmap_pci_dma(&pci_stub);
-        assert(M.dma_unmap_page_calls == 2 && M.last_dma_unmap_dev == &gdev);
-        assert(M.uvm_unmap_gpu_dev_calls == 1 && M.last_uvm_unmap_dev == &gdev);
+        assert(M.dma_unmap_page_calls == 2 && M.last_dma_unmap_dev == &gpdev.dev);
+        assert(M.uvm_unmap_gpu_dev_calls == 1 && M.last_uvm_unmap_dev == &gpdev.dev);
 
         nv_rs_rmapi_os_free_pages(alloc_tok);
         assert(M.total_page_allocs == 0 && mock_active_alloc_count() == 0);
