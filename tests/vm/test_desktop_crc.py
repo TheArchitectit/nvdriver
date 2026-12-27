@@ -80,18 +80,11 @@ COMPILE_TIMEOUT = 60
 
 
 def _compile(args: list[str], *, input: str | None = None) -> subprocess.CompletedProcess:
-    if input is not None:
-        return subprocess.run(
-            [*cc_cmd(), *args],
-            cwd=ROOT,
-            input=input,
-            text=True,
-            check=True,
-            timeout=COMPILE_TIMEOUT,
-        )
     return subprocess.run(
         [*cc_cmd(), *args],
         cwd=ROOT,
+        input=input,
+        text=input is not None,
         check=True,
         timeout=COMPILE_TIMEOUT,
     )
