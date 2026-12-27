@@ -624,6 +624,7 @@ MOCK_HEADERS: dict[str, str] = {
 
             /* Call counters & injections */
             int open_gpu_calls;
+            u32 last_open_gpu_id;
             int close_gpu_calls;
             int open_gpu_rc;
             int vram_alloc_calls;
@@ -1322,8 +1323,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return M.gpu_count;
     }
     int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp) {
-        (void)gpu_id; (void)sp;
+        (void)sp;
         M.open_gpu_calls++;
+        M.last_open_gpu_id = gpu_id;
         if (M.open_gpu_rc == 0)
             M.active_rm_gpu_opens++;
         return M.open_gpu_rc;
@@ -2193,6 +2195,7 @@ TEST_HARNESS_C = textwrap.dedent(
         u32 num_heads = reply[3];
         u32 num_disps = reply[4];
         assert(status == 0 && dev_handle != 0 && num_heads == 2 && num_disps >= 1);
+        assert(M.last_open_gpu_id == 0x202u);
 
         /* DECLARE_EVENT_INTEREST (cmd=33) */
         u32 ev_int[2] = { 0x3u, 0u };
