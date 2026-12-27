@@ -31,7 +31,7 @@ from gmc_facts import DEFINES, PRELUDE_SOURCE, makefile_flags, tree_version  # n
 from oracle_gmc_static_info import function  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
-from _process_group import run_process_group  # noqa: E402
+from _process_group import run_process_group, termination_as_exit  # noqa: E402
 
 COMPILE_TIMEOUT = 120
 PROBE_TIMEOUT = 30
@@ -40,9 +40,11 @@ PROBE_TIMEOUT = 30
 def _run_bounded(
     cmd: list[str], *, timeout: int, cwd: Path | None = None, check: bool = False
 ) -> subprocess.CompletedProcess[str]:
-    return run_process_group(
-        cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=check
-    )
+    with termination_as_exit():
+        return run_process_group(
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=check,
+            termination_grace=0.25,
+        )
 
 ROOT = Path(__file__).resolve().parents[1]
 # the release whose tree is being read (set by main; the generated header names it)
