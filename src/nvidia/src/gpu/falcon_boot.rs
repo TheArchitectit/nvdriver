@@ -331,7 +331,7 @@ mod tests {
                 wait_clears_ownership: true,
                 events: [None; 128],
                 event_count: 0,
-                saw_privileged_during_reset: false,
+                saw_privileged_during_reset: true,
                 saw_restored_privileged_at_delay: false,
                 captured_dmem: [0u8; 0x54],
             }
@@ -402,7 +402,7 @@ mod tests {
         }
 
         fn reset_hold(&mut self, hold: bool) -> Result<(), Self::Unavailable> {
-            self.saw_privileged_during_reset = self.engine.privileged;
+            self.saw_privileged_during_reset &= self.engine.privileged;
             self.push(Event::ResetHold(hold));
             Ok(())
         }
