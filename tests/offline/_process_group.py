@@ -94,15 +94,17 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
         # Cleanup errors must not replace the communication failure.
         with suppress(OSError):
             if _owns_group(proc, error):
-                if termination_grace:
+                try:
+                    if termination_grace:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGTERM)
+                            # Do not reap the leader before the final group signal.
+                            time.sleep(termination_grace)
+                finally:
                     with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        # Do not reap the leader before the final group signal.
-                        time.sleep(termination_grace)
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=1)
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
         raise
     finally:
         for stream in (proc.stdin, proc.stdout, proc.stderr):
