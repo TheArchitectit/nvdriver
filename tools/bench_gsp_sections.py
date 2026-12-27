@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import statistics
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,14 +17,32 @@ import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_gsp_sections.rs'
 SRC='src/nvidia/src/gpu/gsp_image.rs'
+GIT_TIMEOUT=60
+CARGO_TIMEOUT=300
+BENCH_TIMEOUT=120
 
 def sha(x):return hashlib.sha256(x).hexdigest()
 def validate_oracle(proof):
  if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) < 1024:
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 
+def _run_cargo_build(cmd,cwd,timeout=CARGO_TIMEOUT):
+ proc=subprocess.Popen(cmd,cwd=cwd,stdout=subprocess.DEVNULL,start_new_session=True)
+ try:
+  rc=proc.wait(timeout=timeout)
+ except BaseException:
+  try:os.killpg(proc.pid,signal.SIGTERM)
+  except ProcessLookupError:pass
+  try:proc.wait(timeout=5)
+  except subprocess.TimeoutExpired:pass
+  try:os.killpg(proc.pid,signal.SIGKILL)
+  except ProcessLookupError:pass
+  if proc.poll() is None:proc.wait()
+  raise
+ if rc!=0:raise subprocess.CalledProcessError(rc,cmd)
+
 def git_blob(revision,path):
- return subprocess.check_output(['git','show',f'{revision}:{path}'],cwd=ROOT)
+ return subprocess.check_output(['git','show',f'{revision}:{path}'],cwd=ROOT,timeout=GIT_TIMEOUT)
 
 def staged_source_hash(root,revision):
  raw=(root/SRC).read_bytes()
@@ -39,8 +58,8 @@ def stage_harness(root,data):
 def worktree_list():
  # The output and its record separator. Git before 2.36 has no -z (usage error, 129) and only lists lines.
  command=['git','worktree','list','--porcelain']
- run=subprocess.run([*command,'-z'],cwd=ROOT,capture_output=True)
- if run.returncode==129:return subprocess.check_output(command,cwd=ROOT),b'\n'
+ run=subprocess.run([*command,'-z'],cwd=ROOT,capture_output=True,check=False,timeout=GIT_TIMEOUT)
+ if run.returncode==129:return subprocess.check_output(command,cwd=ROOT,timeout=GIT_TIMEOUT),b'\n'
  if run.returncode:sys.stderr.write(os.fsdecode(run.stderr))
  run.check_returncode()
  return run.stdout,b'\0'
@@ -62,7 +81,7 @@ def private_workspace():
   # registration query is also insufficient evidence that deletion is safe.
   try:
    retained=[p for p in registered_paths() if p==d or p.is_relative_to(d)]
-  except (OSError,subprocess.CalledProcessError) as exc:
+  except (OSError,subprocess.CalledProcessError,subprocess.TimeoutExpired) as exc:
    raise RuntimeError(f'Cannot verify Git cleanup; workspace retained at {d}') from exc
   if retained:
    raise RuntimeError(f'Git cleanup incomplete; workspace retained at {d}; registrations: {retained}')
@@ -75,7 +94,7 @@ def worktree_identity(path):
  if path.is_symlink() or not registered_worktree(path):
   raise RuntimeError(f'worktree registration missing or rebound: {path}')
  checkout=path.stat();gitfile=path/'.git';link=gitfile.stat()
- gitdir=Path(subprocess.check_output(['git','-C',str(path),'rev-parse','--absolute-git-dir'],text=True).strip()).resolve(strict=True)
+ gitdir=Path(subprocess.check_output(['git','-C',str(path),'rev-parse','--absolute-git-dir'],text=True,timeout=GIT_TIMEOUT).strip()).resolve(strict=True)
  admin=gitdir.stat()
  return (checkout.st_dev,checkout.st_ino,link.st_dev,link.st_ino,gitfile.read_bytes(),str(gitdir),admin.st_dev,admin.st_ino)
 
@@ -83,7 +102,7 @@ def worktree_identity(path):
 def remove_owned_worktree(path,identity):
  if worktree_identity(path)!=identity:
   raise RuntimeError(f'worktree identity changed; retain {path}')
- subprocess.run(['git','worktree','remove','--force',str(path)],cwd=ROOT,check=True)
+ subprocess.run(['git','worktree','remove','--force',str(path)],cwd=ROOT,check=True,timeout=GIT_TIMEOUT)
 
 
 def private_worktree(stack,path,revision):
@@ -92,19 +111,19 @@ def private_worktree(stack,path,revision):
  if path.exists() or path.is_symlink() or registered_worktree(path):
   raise RuntimeError('private worktree path already exists')
  try:
-  subprocess.run(['git','worktree','add','--detach',str(path),revision],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
- except BaseException:
+  subprocess.run(['git','worktree','add','--detach',str(path),revision],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
+ except BaseException as exc:
   # A failed checkout hook may already have registered this unique private
   # path. Without a recorded creation identity retain it for recovery.
   if registered_worktree(path):
-   raise RuntimeError(f'failed checkout registered {path}; retain for recovery')
+   raise RuntimeError(f'failed checkout registered {path}; retain for recovery') from exc
   raise
  stack.callback(remove_owned_worktree,path,worktree_identity(path))
  return path
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();cpu=min(os.sched_getaffinity(0));cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  harness=git_blob(head,'tools/bench_gsp_sections.rs')
  script=git_blob(head,'tools/bench_gsp_sections.py')
  if script!=Path(__file__).read_bytes():raise ValueError('benchmark script differs from pinned HEAD')
@@ -114,11 +133,11 @@ def main():
    for name,revision in [('baseline',base),('candidate',head)]:
     src=private_worktree(stack,d/(name+'-source'),revision)
     source_hashes[name]=staged_source_hash(src,revision)
-    compilers[name]=subprocess.check_output(['rustc','--version','--verbose'],cwd=src,text=True)
+    compilers[name]=subprocess.check_output(['rustc','--version','--verbose'],cwd=src,text=True,timeout=GIT_TIMEOUT)
     target=d/f'target-{name}'
     example=stage_harness(src,harness)
     try:
-     subprocess.run(['cargo','build','-p','nv-rs-core','--release','--example','bench_gsp_sections','--target-dir',str(target)],cwd=src,check=True,stdout=subprocess.DEVNULL)
+     _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_gsp_sections','--target-dir',str(target)],cwd=src)
      b=d/name if name!='baseline' else d/'baseline-bin'
      shutil.copy2(target/'release/examples/bench_gsp_sections',b);bins[name]=b
      binary_hashes[name]=sha(b.read_bytes())
@@ -126,13 +145,13 @@ def main():
       raise ValueError('build inputs changed during compilation')
     finally:example.unlink()
    os.sched_setaffinity(0,{cpu})
-   proof={name:subprocess.check_output([str(b),'verify']) for name,b in bins.items()}
+   proof={name:subprocess.check_output([str(b),'verify'],timeout=BENCH_TIMEOUT) for name,b in bins.items()}
    validate_oracle(proof)
    for n,long,pattern in [(1,0,'hit'),(1,0,'miss'),(4,0,'hit'),(4,0,'miss'),(32,0,'hit'),(32,0,'miss'),(126,0,'hit'),(126,0,'miss'),(32,256,'hit'),(32,256,'miss')]:
     pairs=[]
     for i in range(a.pairs):
      row={}
-     for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(n),str(long),pattern],text=True).split()))
+     for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(n),str(long),pattern],text=True,timeout=BENCH_TIMEOUT).split()))
      pairs.append(row)
     summary={}
     for name in bins:
