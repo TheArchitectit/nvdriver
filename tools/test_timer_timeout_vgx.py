@@ -79,7 +79,7 @@ def _collect_streams_unreaped(proc, argv, timeout, *, input_data, encoding, erro
     deadline = time.monotonic() + timeout
     chunks = {'stdout': [], 'stderr': []}
     if input_data is not None and isinstance(input_data, str):
-        input_bytes = input_data.encode(encoding, errors=errors)
+        input_bytes = input_data.encode(encoding, errors=errors) if input_data else b''
     else:
         input_bytes = input_data
     stdin_offset = 0
