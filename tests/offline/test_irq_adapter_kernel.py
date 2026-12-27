@@ -253,9 +253,21 @@ void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; mock_mutex
 void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; mock_mutex_depth--; }
 
 static int mock_spinlock_depth = 0;
+static spinlock_t *mock_held_spinlock = NULL;
 void spin_lock_init(spinlock_t *l) { l->locked = 0; }
-void mock_spin_lock(spinlock_t *l) { assert(!l->locked); l->locked = 1; mock_spinlock_depth++; }
-void mock_spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; mock_spinlock_depth--; }
+void mock_spin_lock(spinlock_t *l) {
+    assert(!l->locked);
+    l->locked = 1;
+    mock_spinlock_depth++;
+    mock_held_spinlock = l;
+}
+void mock_spin_unlock(spinlock_t *l) {
+    assert(l->locked);
+    l->locked = 0;
+    mock_spinlock_depth--;
+    if (mock_held_spinlock == l)
+        mock_held_spinlock = NULL;
+}
 
 static bool mock_pci_get_ok = true;
 bool nv_rs_pci_get(struct nv_rs_pci *pci)
@@ -278,8 +290,16 @@ static int mock_msix_vec_count_ret = 4;
 static int mock_msix_vec_count_calls = 0;
 static int mock_alloc_vectors_active = 0;
 static unsigned int mock_alloc_mode_allow = PCI_IRQ_MSIX | PCI_IRQ_MSI | PCI_IRQ_INTX;
+static unsigned int mock_alloc_attempts[8];
+static int mock_alloc_attempt_count = 0;
 static int mock_pci_intx_calls = 0;
 static int mock_pci_intx_last = -1;
+
+static void reset_alloc_attempts(void)
+{
+    memset(mock_alloc_attempts, 0, sizeof(mock_alloc_attempts));
+    mock_alloc_attempt_count = 0;
+}
 
 int pci_msix_vec_count(struct pci_dev *pdev)
 {
@@ -291,6 +311,8 @@ int pci_msix_vec_count(struct pci_dev *pdev)
 int pci_alloc_irq_vectors(struct pci_dev *pdev, unsigned int min_vecs,
                           unsigned int max_vecs, unsigned int flags)
 {
+    if (mock_alloc_attempt_count < (int)(sizeof(mock_alloc_attempts) / sizeof(mock_alloc_attempts[0])))
+        mock_alloc_attempts[mock_alloc_attempt_count++] = flags;
     pdev->msix_enabled = false;
     pdev->msi_enabled = false;
     if ((flags & PCI_IRQ_MSIX) && (mock_alloc_mode_allow & PCI_IRQ_MSIX)) {
@@ -450,6 +472,8 @@ struct hal_ctx {
     int unmask_calls;
     int custom_unmask_calls;
     int custom_unmask_lock_depth;
+    spinlock_t *custom_unmask_lock;
+    spinlock_t *top_lock;
     int top_calls;
     int thread_calls;
     int mask_ret;
@@ -458,6 +482,12 @@ struct hal_ctx {
     unsigned int last_top_vec;
     unsigned int last_thread_vec;
 };
+
+static void assert_no_active_irqs(void)
+{
+    for (unsigned int i = 0; i < NV_RS_IRQ_MAX_VECTORS; i++)
+        assert(!mock_irqs[i].active);
+}
 
 static int hal_mask(void *c)
 {
@@ -478,13 +508,15 @@ static int hal_custom_unmask(void *c)
     struct hal_ctx *h = c;
     h->custom_unmask_calls++;
     h->custom_unmask_lock_depth = mock_spinlock_depth;
+    h->custom_unmask_lock = mock_held_spinlock;
     return h->unmask_ret;
 }
 
 static unsigned int hal_top(void *c, unsigned int vec)
 {
     struct hal_ctx *h = c;
-    assert(mock_spinlock_depth == 1);
+    assert(mock_spinlock_depth == 1 && mock_held_spinlock != NULL);
+    h->top_lock = mock_held_spinlock;
     h->top_calls++;
     h->last_top_vec = vec;
     return h->top_ret;
@@ -534,9 +566,9 @@ static void test_cold_capabilities_and_boot_timeout(void)
     assert(nv_rs_irq_cold_capabilities(&pci, false, &msix, &msi, &legacy) == 0);
     assert(mock_msix_vec_count_calls == 0 && msix == 0 && msi && legacy);
 
-    /* Negative pci_msix_vec_count propagates error */
-    mock_msix_vec_count_ret = -EINVAL;
-    assert(nv_rs_irq_cold_capabilities(&pci, true, &msix, &msi, &legacy) == -EINVAL);
+    /* Negative pci_msix_vec_count propagates distinct error (-EIO) */
+    mock_msix_vec_count_ret = -EIO;
+    assert(nv_rs_irq_cold_capabilities(&pci, true, &msix, &msi, &legacy) == -EIO);
     assert(mock_msix_vec_count_calls == 1);
 
     /* Positive capabilities reported accurately */
@@ -600,6 +632,7 @@ static void test_accounting_arm_with_and_stats_dump(void)
     /* Dispatch all three top-half outcomes + thread handler */
     h.top_ret = NV_RS_IRQ_HANDLED;
     assert(s0->top(100, s0->cookie) == IRQ_HANDLED);
+    assert(h.custom_unmask_lock != NULL && h.custom_unmask_lock == h.top_lock);
     h.top_ret = NV_RS_IRQ_WAKE_THREAD;
     assert(s0->top(100, s0->cookie) == IRQ_WAKE_THREAD);
     assert(s0->thread(100, s0->cookie) == IRQ_HANDLED);
@@ -712,20 +745,37 @@ static void test_arm_rollback_and_forced_unload_teardown(void)
     assert(nv_rs_irq_prepare_cold_pci(&pci, 0, 0, false, false, &ops, &h, &owner) == -EIO);
     assert(owner == NULL);
 
-    mock_alloc_mode_allow = PCI_IRQ_MSIX;
+    /* All three modes allowed -> MSI-X tried first and selected immediately. */
+    reset_alloc_attempts();
+    mock_alloc_mode_allow = PCI_IRQ_MSIX | PCI_IRQ_MSI | PCI_IRQ_INTX;
     assert(nv_rs_irq_prepare_cold_pci(&pci, 1, NV_RS_IRQ_MAX_VECTORS + 4, true, true, &ops, &h, &owner) == 0);
+    assert(mock_alloc_attempt_count == 1 && mock_alloc_attempts[0] == PCI_IRQ_MSIX);
     assert(nv_rs_irq_mode(owner) == NV_RS_IRQ_MSIX && nv_rs_irq_vectors(owner) == NV_RS_IRQ_MAX_VECTORS);
     assert(nv_rs_irq_close(owner) == 0);
+    assert_no_active_irqs();
 
-    mock_alloc_mode_allow = PCI_IRQ_MSI;
+    /* MSI + INTx allowed (MSI-X fails) -> tries MSI-X first, then falls back to MSI (never INTx). */
+    reset_alloc_attempts();
+    mock_alloc_mode_allow = PCI_IRQ_MSI | PCI_IRQ_INTX;
     assert(nv_rs_irq_prepare_cold_pci(&pci, 1, 2, true, true, &ops, &h, &owner) == 0);
+    assert(mock_alloc_attempt_count == 2 &&
+           mock_alloc_attempts[0] == PCI_IRQ_MSIX &&
+           mock_alloc_attempts[1] == PCI_IRQ_MSI);
     assert(nv_rs_irq_mode(owner) == NV_RS_IRQ_MSI && nv_rs_irq_vectors(owner) == 1);
     assert(nv_rs_irq_close(owner) == 0);
+    assert_no_active_irqs();
 
+    /* Only INTx allowed -> tries MSI-X, then MSI, then falls back to INTx. */
+    reset_alloc_attempts();
     mock_alloc_mode_allow = PCI_IRQ_INTX;
     assert(nv_rs_irq_prepare_cold_pci(&pci, 1, 2, true, true, &ops, &h, &owner) == 0);
+    assert(mock_alloc_attempt_count == 3 &&
+           mock_alloc_attempts[0] == PCI_IRQ_MSIX &&
+           mock_alloc_attempts[1] == PCI_IRQ_MSI &&
+           mock_alloc_attempts[2] == PCI_IRQ_INTX);
     assert(nv_rs_irq_mode(owner) == NV_RS_IRQ_INTX && nv_rs_irq_vectors(owner) == 1);
     assert(nv_rs_irq_close(owner) == 0);
+    assert_no_active_irqs();
 
     mock_try_module_get_ok = true;
     mock_is_runtime_kthread = false;
@@ -736,11 +786,13 @@ int main(void)
     test_cold_capabilities_and_boot_timeout();
     test_accounting_arm_with_and_stats_dump();
     test_arm_rollback_and_forced_unload_teardown();
+    assert_no_active_irqs();
     assert(mock_live_allocs == 0);
     assert(mock_alloc_vectors_active == 0);
     assert(mock_this_module.refcount == 0);
     assert(mock_mutex_depth == 0);
     assert(mock_spinlock_depth == 0);
+    assert(mock_held_spinlock == NULL);
     puts("OK");
     return 0;
 }
