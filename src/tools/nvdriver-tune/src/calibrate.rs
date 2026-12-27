@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::bench::{self, ProbeOutcome};
 use crate::gpu::{
-    discover_gpus_in, normalize_bdf, pci_gpu_id_of_bdf, read_hwmon_sample, DiscoveredGpu,
-    GpuFamily, HwmonSample,
+    discover_gpus_in, fault_bdf_matches, normalize_bdf, pci_gpu_id_of_bdf, read_hwmon_sample,
+    DiscoveredGpu, GpuFamily, HwmonSample,
 };
 use crate::kmsg::{FaultEvent, FaultKind, KmsgTail};
 use crate::profile::{
@@ -191,7 +191,12 @@ impl LinuxBackend {
 
         while let Some(ev) = iter.next() {
             let attributed_to_this = if let Some(ref ev_bdf) = ev.bdf {
-                ev_bdf == bdf
+                if ev_bdf.contains('.') {
+                    ev_bdf == bdf
+                } else {
+                    let gpus = self.discover_gpus();
+                    resolve_fault_bdf(&gpus, ev_bdf).is_some_and(|g| g.bdf == bdf)
+                }
             } else if let Some(ev_gid) = ev.gpu_id {
                 target_gpu_id.is_some_and(|gid| gid == ev_gid)
             } else {
@@ -2295,6 +2300,26 @@ pub fn calibrate_gpus<B: TuneBackend>(
     Ok(report)
 }
 
+fn unique_gpu<'a>(
+    mut matches: impl Iterator<Item = &'a DiscoveredGpu>,
+) -> Option<&'a DiscoveredGpu> {
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Resolves a fault event PCI address: explicit `dddd:bb:dd.f` addresses match exactly, while
+/// functionless stock/GSP-RM `dddd:bb:dd` addresses resolve only when exactly one GPU is on that
+/// PCI device.
+fn resolve_fault_bdf<'a>(gpus: &'a [DiscoveredGpu], bdf: &str) -> Option<&'a DiscoveredGpu> {
+    if bdf.contains('.') {
+        return gpus.iter().find(|g| g.bdf == bdf);
+    }
+    unique_gpu(gpus.iter().filter(|g| fault_bdf_matches(bdf, &g.bdf)))
+}
+
 /// Resolves the target GPU for a [`FaultEvent`] using explicit identity (`bdf` or `gpu_id`),
 /// falling back to a sole GV100 only for unattributed GV100 HBM events on single-GV100 hosts.
 fn resolve_fault_gpu<'a>(
@@ -2302,17 +2327,10 @@ fn resolve_fault_gpu<'a>(
     event: &FaultEvent,
 ) -> Option<&'a DiscoveredGpu> {
     if let Some(ref bdf) = event.bdf {
-        return gpus.iter().find(|g| &g.bdf == bdf);
+        return resolve_fault_bdf(gpus, bdf);
     }
     if let Some(gid) = event.gpu_id {
-        let mut matches = gpus
-            .iter()
-            .filter(|g| pci_gpu_id_of_bdf(&g.bdf) == Some(gid));
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        return Some(first);
+        return unique_gpu(gpus.iter().filter(|g| pci_gpu_id_of_bdf(&g.bdf) == Some(gid)));
     }
     match event.kind {
         FaultKind::HbmAdaptiveBackoff { .. } | FaultKind::HbmLockFailed { .. } => {
@@ -3278,6 +3296,65 @@ mod tests {
         assert_eq!(prof.hbm_ndiv, 74);
         assert_eq!(prof.hbm_min_bad_ndiv, 78);
         assert_eq!(prof.demotions, 3);
+    }
+
+    #[test]
+    fn functionless_xid_resolves_to_unique_nonzero_function_gpu() {
+        let mut backend = MockBackend::with_v100("0000:81:00.1", 0x7777, 82, 190);
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
+
+        let ev = FaultEvent {
+            bdf: Some("0000:81:00".into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::SmFault { xid: 48 },
+        };
+        assert!(handle_fault_event(&mut backend, &mut store, None, &ev, None).unwrap());
+        assert_eq!(
+            store.profiles.get("dsn:0000000000007777").unwrap().gpc_ndiv,
+            184
+        );
+    }
+
+    #[test]
+    fn functionless_xid_on_shared_device_requires_unique_match() {
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x8880, 82, 190);
+        backend.gpus.push(DiscoveredGpu {
+            bdf: "0000:81:00.1".into(),
+            id: "dsn:0000000000008881".into(),
+            dsn: Some(0x8881),
+            uuid: None,
+            minor: Some(1),
+            pci_device: 0x1db5,
+            family: GpuFamily::Gv100,
+        });
+        backend.max_good_hbm.insert("0000:81:00.1".into(), 82);
+        backend.max_good_gpc.insert("0000:81:00.1".into(), 190);
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
+
+        // Both functions share `0000:81:00`, so a functionless Xid must not guess `.0`.
+        let functionless = FaultEvent {
+            bdf: Some("0000:81:00".into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::SmFault { xid: 48 },
+        };
+        assert!(!handle_fault_event(&mut backend, &mut store, None, &functionless, None).unwrap());
+        assert_eq!(store.profiles["dsn:0000000000008880"].gpc_ndiv, 190);
+        assert_eq!(store.profiles["dsn:0000000000008881"].gpc_ndiv, 190);
+
+        // An explicit non-zero function address still demotes only that function.
+        let explicit_func1 = FaultEvent {
+            bdf: Some("0000:81:00.1".into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::SmFault { xid: 48 },
+        };
+        assert!(handle_fault_event(&mut backend, &mut store, None, &explicit_func1, None).unwrap());
+        assert_eq!(store.profiles["dsn:0000000000008880"].gpc_ndiv, 190);
+        assert_eq!(store.profiles["dsn:0000000000008881"].gpc_ndiv, 184);
     }
 
     #[test]

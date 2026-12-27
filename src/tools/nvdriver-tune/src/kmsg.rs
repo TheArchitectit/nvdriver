@@ -23,7 +23,8 @@ pub enum FaultKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultEvent {
-    /// PCI BDF when present in the log line (e.g. `NVRM: Xid (PCI:...)`).
+    /// PCI BDF when present in the log line (e.g. `NVRM: Xid (PCI:...)`). Stock/GSP-RM Xid
+    /// addresses may omit the function (`dddd:bb:dd`); that functionless identity is preserved.
     pub bdf: Option<String>,
     /// Driver `nv_rs_pci_gpu_id` (`(domain << 16) | (bus << 8) | dev`) when logged as `GPU:0x...`.
     pub gpu_id: Option<u32>,
@@ -56,18 +57,20 @@ fn classify_xid(after: &str) -> Option<FaultKind> {
     }
 }
 
-/// Normalizes PCI BDFs appearing after `PCI:` in `NVRM: Xid` and driver logs.
-/// Accepts both explicit `dddd:bb:dd.f` / `bb:dd.f` and stock/GSP-RM `dddd:bb:dd`
-/// (which omits `.0`, matching `krcReportXid_IMPL` / `gsp_xid::format_line`).
+/// Normalizes PCI BDFs in `NVRM: Xid (PCI:...)` records.
+/// Accepts explicit `dddd:bb:dd.f` / `bb:dd.f` and stock/GSP-RM `dddd:bb:dd`
+/// (matching `krcReportXid_IMPL` / `gsp_xid::format_line`). The latter omits the
+/// function even when it is non-zero, so it is kept functionless for unique resolution.
 fn normalize_xid_pci_bdf(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if let Some(bdf) = normalize_bdf(trimmed) {
         return Some(bdf);
     }
-    if !trimmed.contains('.') && trimmed.matches(':').count() == 2 {
-        return normalize_bdf(&format!("{trimmed}.0"));
+    if trimmed.contains('.') || trimmed.matches(':').count() != 2 {
+        return None;
     }
-    None
+    let normalized = normalize_bdf(&format!("{trimmed}.0"))?;
+    normalized.strip_suffix(".0").map(str::to_string)
 }
 
 fn extract_optional_pci_bdf(msg: &str) -> Option<String> {
@@ -76,7 +79,7 @@ fn extract_optional_pci_bdf(msg: &str) -> Option<String> {
             .split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
             .next()
             .unwrap_or("");
-        if let Some(bdf) = normalize_xid_pci_bdf(token) {
+        if let Some(bdf) = normalize_bdf(token) {
             return Some(bdf);
         }
     }
@@ -280,7 +283,7 @@ mod tests {
         assert_eq!(
             parse_kmsg_line(line13),
             Some(FaultEvent {
-                bdf: Some("0000:01:00.0".into()),
+                bdf: Some("0000:01:00".into()),
                 gpu_id: None,
                 kmsg_ts_us: Some(144_052_002),
                 kind: FaultKind::SmFault { xid: 13 },
@@ -292,10 +295,22 @@ mod tests {
         assert_eq!(
             parse_kmsg_line(line48_hbm),
             Some(FaultEvent {
-                bdf: Some("0001:81:00.0".into()),
+                bdf: Some("0001:81:00".into()),
                 gpu_id: None,
                 kmsg_ts_us: Some(144_052_003),
                 kind: FaultKind::HbmEccXid { xid: 48 },
+            })
+        );
+
+        // Explicit nonzero function suffixes stay explicit.
+        let line13_func1 = "3,1207,144052003,-;NVRM: Xid (PCI:0000:81:00.1): 13, pid=3730, name=cuda-soak-fault, Graphics Exception";
+        assert_eq!(
+            parse_kmsg_line(line13_func1),
+            Some(FaultEvent {
+                bdf: Some("0000:81:00.1".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(144_052_003),
+                kind: FaultKind::SmFault { xid: 13 },
             })
         );
 
@@ -362,6 +377,21 @@ mod tests {
             })
         );
 
+        // HBM records keep explicit-BDF precedence even when a functionless `PCI:` token is present.
+        let backoff_with_pci_and_explicit = "4,102,5003,-;nvidia_rs: 0000:81:00.1 PCI:0000:81:00 GV100 HBM2 adaptive backoff: 1107.0 MHz -> 1053.0 MHz (NDIV 82 -> 78, locked in 42 us, reason: ecc-sbe)";
+        assert_eq!(
+            parse_kmsg_line(backoff_with_pci_and_explicit),
+            Some(FaultEvent {
+                bdf: Some("0000:81:00.1".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(5003),
+                kind: FaultKind::HbmAdaptiveBackoff {
+                    from_ndiv: 82,
+                    to_ndiv: 78,
+                },
+            })
+        );
+
         let lock_fail = "4,101,5002,-;nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=82 did not lock or read back; rolled back to 877.5 MHz";
         assert_eq!(
             parse_kmsg_line(lock_fail),
@@ -375,18 +405,22 @@ mod tests {
     }
 
     #[test]
-    fn drain_events_handles_eintr_epipe_and_non_utf8_records() {
-        let mut raw_non_utf8 =
-            b"3,200,9001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=bad\xffname, ExDetail 0x1"
+    fn drain_events_handles_eintr_epipe_escaped_and_non_utf8_records() {
+        // `/dev/kmsg` escapes non-printable process-name bytes as ASCII `\xff`.
+        let production_escaped =
+            b"3,200,9001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=bad\\xffname, ExDetail 0x1\n"
                 .to_vec();
-        raw_non_utf8.push(b'\n');
+        // The lossy decoder also tolerates raw invalid UTF-8 from a generic reader that does
+        // not pre-escape bytes.
+        let raw_non_utf8 =
+            b"3,201,9002,-;NVRM: Xid (PCI:0000:b3:00.0): 63, pid=43, name=bad\xffname\n".to_vec();
 
         let mut reader = ScriptedReader {
             steps: VecDeque::from([
                 Err(io::Error::from(io::ErrorKind::Interrupted)),
                 Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                Ok(production_escaped),
                 Ok(raw_non_utf8),
-                Ok(b"3,201,9002,-;NVRM: Xid (PCI:0000:b3:00.0): 63, Row remapping\n".to_vec()),
                 Err(io::Error::from(io::ErrorKind::WouldBlock)),
             ]),
         };
@@ -396,7 +430,7 @@ mod tests {
             events,
             vec![
                 FaultEvent {
-                    bdf: Some("0000:81:00.0".into()),
+                    bdf: Some("0000:81:00".into()),
                     gpu_id: None,
                     kmsg_ts_us: Some(9001),
                     kind: FaultKind::SmFault { xid: 48 },

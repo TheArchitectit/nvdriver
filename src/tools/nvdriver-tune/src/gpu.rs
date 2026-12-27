@@ -247,6 +247,18 @@ pub fn normalize_bdf(raw: &str) -> Option<String> {
     Some(format!("{dom:04x}:{bus:02x}:{dev:02x}.{func:x}"))
 }
 
+/// True when a fault-event PCI address matches `gpu_bdf`. Explicit `dddd:bb:dd.f` addresses match
+/// exactly; functionless stock/GSP-RM Xid addresses (`dddd:bb:dd`) match any function on that
+/// device. Callers with a GPU inventory must only resolve functionless addresses when unique.
+pub fn fault_bdf_matches(fault_bdf: &str, gpu_bdf: &str) -> bool {
+    if fault_bdf.contains('.') {
+        return fault_bdf == gpu_bdf;
+    }
+    gpu_bdf
+        .rsplit_once('.')
+        .is_some_and(|(device, _)| device == fault_bdf)
+}
+
 /// Computes the driver's `nv_rs_pci_gpu_id` encoding (`(domain << 16) | (bus << 8) | dev`)
 /// from a canonical BDF string, used to match `NVRM: Xid (GPU:0x%08x)` records.
 pub fn pci_gpu_id_of_bdf(bdf: &str) -> Option<u32> {
@@ -464,6 +476,14 @@ mod tests {
         assert_eq!(pci_gpu_id_of_bdf("0001:b3:04.0"), Some(0x0001_b304));
         assert_eq!(parse_bdf_parts("81:00.0"), Some((None, 0x81, 0, 0)));
         assert_eq!(parse_bdf_parts("0000:81:00.0"), Some((Some(0), 0x81, 0, 0)));
+    }
+
+    #[test]
+    fn fault_bdf_matches_explicit_and_functionless_devices() {
+        assert!(fault_bdf_matches("0000:81:00.1", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00.1", "0000:81:00.0"));
+        assert!(fault_bdf_matches("0000:81:00", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00", "0000:81:01.0"));
     }
 
     #[test]
