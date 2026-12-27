@@ -138,7 +138,7 @@ mod tests {
     struct MockGpu {
         pci: *mut c_void,
         storage: Box<MaybeUninit<KernelGpu>>,
-        removed: bool,
+        removed: core::cell::Cell<bool>,
     }
 
     impl MockGpu {
@@ -177,22 +177,25 @@ mod tests {
             Self {
                 pci,
                 storage,
-                removed: false,
+                removed: core::cell::Cell::new(false),
             }
         }
 
-        fn lease(&self) -> GpuLease {
-            // SAFETY: `storage` holds a prepared `KernelGpu` alive for `self`.
-            unsafe { GpuLease::acquire_pinned(self.storage.as_ptr().cast_mut()) }
-                .expect("acquire mock GPU lease")
+        /// Acquires a `GpuLease` scoped strictly to the closure so `self.storage` cannot drop
+        /// while the lease is live.
+        fn with_lease<R>(&self, f: impl FnOnce(&GpuLease) -> R) -> R {
+            // SAFETY: `self.storage` holds a prepared `KernelGpu` alive for the entire call to `f`,
+            // and `lease` is dropped before returning to the caller.
+            let lease = unsafe { GpuLease::acquire_pinned(self.storage.as_ptr().cast_mut()) }
+                .expect("acquire mock GPU lease");
+            f(&lease)
         }
 
-        fn mark_removed(&mut self) {
-            if !self.removed {
-                self.removed = true;
+        fn mark_removed(&self) {
+            if !self.removed.replace(true) {
                 // SAFETY: Marks the mock GPU removed; `storage` remains allocated until `Drop`.
                 unsafe {
-                    nv_rs_gpu_mark_removed(self.storage.as_mut_ptr());
+                    nv_rs_gpu_mark_removed(self.storage.as_ptr().cast_mut());
                     fixture_pci_remove(self.pci);
                 }
             }
@@ -214,18 +217,23 @@ mod tests {
         }
     }
 
+    fn mmio_guard() -> impl Drop {
+        // SAFETY: Single-threaded host unit test enables mock MMIO register store; the returned
+        // `Restore` guard disables it on scope exit even when panicking.
+        unsafe { fixture_mmio_enable() };
+        let _ = log_lines();
+        Restore(|| {
+            // SAFETY: Restores default mock MMIO state after the test finishes.
+            unsafe { fixture_mmio_disable() };
+        })
+    }
+
     #[test]
     fn post_if_cold_returns_ok_for_warm_gp100_without_writes_or_logs() {
-        // SAFETY: Enables mock MMIO register store; `_restore` disables it even on panic.
-        unsafe { fixture_mmio_enable() };
-        let _restore = Restore(|| {
-            // SAFETY: Restores default MMIO state after the test.
-            unsafe { fixture_mmio_disable() };
-        });
-        let _ = log_lines();
+        let _restore = mmio_guard();
 
         let gpu = MockGpu::new(cold::GP100_BOOT0, 0x15f8, 0x21);
-        // SAFETY: Configures BAR0 registers representing a warm, already-POSTed P100.
+        // SAFETY: Single-threaded host test configures BAR0 registers representing a warm P100.
         unsafe {
             fixture_mmio_set(u64::from(cold::BOOT0), cold::GP100_BOOT0);
             fixture_mmio_set(u64::from(cold::POST), cold::POST_DONE);
@@ -235,64 +243,81 @@ mod tests {
             fixture_mmio_set(0x0010_a040, 0); // PMU MAILBOX0
         }
 
-        let lease = gpu.lease();
-        // SAFETY: Acquires BAR0 lock on the live mock GPU.
-        let mut guard = unsafe { lease.lock_register_io() }.expect("lock register io");
-        assert_eq!(post_if_cold(&mut guard), Ok(()));
-        // SAFETY: Reads the mock MMIO write counter.
-        assert_eq!(unsafe { fixture_mmio_writes() }, 0);
+        gpu.with_lease(|lease| {
+            // SAFETY: Single-threaded test acquires BAR0 lock on the live mock GPU.
+            let mut guard = unsafe { lease.lock_register_io() }.expect("lock register io");
+            assert_eq!(post_if_cold(&mut guard), Ok(()));
+        });
+        // SAFETY: `fixture_mmio_writes` reads a plain single-threaded test counter.
+        let writes = unsafe { fixture_mmio_writes() };
+        assert_eq!(writes, 0);
         assert!(log_lines().is_empty());
     }
 
     #[test]
     fn post_if_cold_refuses_non_gp100_mixed_state_and_removed_probe_inputs() {
-        // SAFETY: Enables mock MMIO register store; `_restore` disables it even on panic.
-        unsafe { fixture_mmio_enable() };
-        let _restore = Restore(|| {
-            // SAFETY: Restores default MMIO state after the test.
-            unsafe { fixture_mmio_disable() };
-        });
-        let _ = log_lines();
+        let _restore = mmio_guard();
 
         // 1. Cold non-GP100 BOOT0 (GV100) is refused before any write and logs the refusal line.
         let gpu = MockGpu::new(cold::GP100_BOOT0, 0x15f8, 0x22);
-        // SAFETY: Configures cold registers with a non-GP100 BOOT0.
+        // SAFETY: Single-threaded host test configures cold registers with a non-GP100 BOOT0.
         unsafe {
             fixture_mmio_set(u64::from(cold::BOOT0), 0x1400_00a1);
             fixture_mmio_set(u64::from(cold::POST), 0);
             fixture_mmio_set(u64::from(cold::CSTATUS), 0);
         }
-        let lease = gpu.lease();
-        // SAFETY: Acquires BAR0 lock on the live mock GPU.
-        let mut guard = unsafe { lease.lock_register_io() }.expect("lock register io");
-        assert_eq!(post_if_cold(&mut guard), Err(REFUSED));
-        // SAFETY: Reads the mock MMIO write counter.
-        assert_eq!(unsafe { fixture_mmio_writes() }, 0);
-        assert_eq!(log_lines(), EXPECTED_REFUSAL_LOG);
+        gpu.with_lease(|lease| {
+            // SAFETY: Single-threaded test acquires BAR0 lock on the live mock GPU.
+            let mut guard = unsafe { lease.lock_register_io() }.expect("lock register io");
+            assert_eq!(post_if_cold(&mut guard), Err(REFUSED));
+            // SAFETY: `fixture_mmio_writes` reads a plain single-threaded test counter.
+            let writes = unsafe { fixture_mmio_writes() };
+            assert_eq!(writes, 0);
+            assert_eq!(log_lines(), EXPECTED_REFUSAL_LOG);
 
-        // 2. Mixed GP100 state (POST set, CSTATUS zero) is refused and logged without writes.
-        // SAFETY: Configures GP100 BOOT0 with mixed POST_DONE=1 and CSTATUS=0.
+            // 2. Mixed GP100 state (POST set, CSTATUS zero) is refused and logged without writes.
+            // SAFETY: Single-threaded host test configures GP100 BOOT0 with mixed POST/CSTATUS.
+            unsafe {
+                fixture_mmio_set(u64::from(cold::BOOT0), cold::GP100_BOOT0);
+                fixture_mmio_set(u64::from(cold::POST), cold::POST_DONE);
+                fixture_mmio_set(u64::from(cold::CSTATUS), 0);
+            }
+            assert_eq!(post_if_cold(&mut guard), Err(REFUSED));
+            // SAFETY: `fixture_mmio_writes` reads a plain single-threaded test counter.
+            let writes = unsafe { fixture_mmio_writes() };
+            assert_eq!(writes, 0);
+            assert_eq!(log_lines(), EXPECTED_REFUSAL_LOG);
+        });
+
+        // 3. Matching non-GP100 probe and register identities (GV100) are refused without writes.
+        let gv100 = MockGpu::new(0x1400_00a1, 0x1db5, 0x24);
+        // SAFETY: Single-threaded host test configures matching GV100 BOOT0 and cold state.
         unsafe {
-            fixture_mmio_set(u64::from(cold::BOOT0), cold::GP100_BOOT0);
-            fixture_mmio_set(u64::from(cold::POST), cold::POST_DONE);
+            fixture_mmio_set(u64::from(cold::BOOT0), 0x1400_00a1);
+            fixture_mmio_set(u64::from(cold::POST), 0);
             fixture_mmio_set(u64::from(cold::CSTATUS), 0);
         }
-        assert_eq!(post_if_cold(&mut guard), Err(REFUSED));
-        // SAFETY: Reads the mock MMIO write counter.
-        assert_eq!(unsafe { fixture_mmio_writes() }, 0);
+        gv100.with_lease(|lease| {
+            // SAFETY: Single-threaded test acquires BAR0 lock on the live mock GV100 GPU.
+            let mut guard = unsafe { lease.lock_register_io() }.expect("lock register io");
+            assert_eq!(post_if_cold(&mut guard), Err(REFUSED));
+        });
+        // SAFETY: `fixture_mmio_writes` reads a plain single-threaded test counter.
+        let writes = unsafe { fixture_mmio_writes() };
+        assert_eq!(writes, 0);
         assert_eq!(log_lines(), EXPECTED_REFUSAL_LOG);
-        drop(guard);
-        drop(lease);
 
-        // 3. Removed GPU causes `guard.probe_inputs()` to fail with -19 before calling cold::post_if_cold.
-        let mut removed_gpu = MockGpu::new(cold::GP100_BOOT0, 0x15f8, 0x23);
-        let lease2 = removed_gpu.lease();
-        // SAFETY: Acquires BAR0 lock while GPU is live, then marks GPU removed so `probe_inputs` fails.
-        let mut guard2 = unsafe { lease2.lock_register_io() }.expect("lock register io");
-        removed_gpu.mark_removed();
-        assert_eq!(post_if_cold(&mut guard2), Err(REFUSED));
-        // SAFETY: Reads the mock MMIO write counter.
-        assert_eq!(unsafe { fixture_mmio_writes() }, 0);
+        // 4. Removed GPU causes `guard.probe_inputs()` to fail with -19 before calling cold::post_if_cold.
+        let removed_gpu = MockGpu::new(cold::GP100_BOOT0, 0x15f8, 0x23);
+        removed_gpu.with_lease(|lease2| {
+            // SAFETY: Single-threaded test acquires BAR0 lock while GPU is live, then marks it removed.
+            let mut guard2 = unsafe { lease2.lock_register_io() }.expect("lock register io");
+            removed_gpu.mark_removed();
+            assert_eq!(post_if_cold(&mut guard2), Err(REFUSED));
+        });
+        // SAFETY: `fixture_mmio_writes` reads a plain single-threaded test counter.
+        let writes = unsafe { fixture_mmio_writes() };
+        assert_eq!(writes, 0);
         // Probe-input refusal emits bring-up notes directly and does not call `nv_rs_legacy_fw_log`.
         assert!(log_lines().is_empty());
     }
