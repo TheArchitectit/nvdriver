@@ -5,12 +5,65 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 COMPILE_TIMEOUT = 120
 PROBE_TIMEOUT = 30
+TERM_GRACE = 2.0
+
+
+def _wait_leader_unreaped(pid: int, grace: float) -> None:
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if res is not None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.02, remaining))
+
+
+def _run_isolated(
+    cmd: list[str], *, timeout: float, grace: float = TERM_GRACE
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            _wait_leader_unreaped(proc.pid, grace)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
 # machine that has it instead of silently skipping; OPEN_GPU_ROOT still overrides.
@@ -421,15 +474,18 @@ def main(report_path: str | os.PathLike[str] | None = None) -> int:
             exe,
         ]
         try:
-            res = subprocess.run(
-                cmd, capture_output=True, text=True, check=False, timeout=COMPILE_TIMEOUT
-            )
+            res = _run_isolated(cmd, timeout=COMPILE_TIMEOUT)
         except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot run C compiler: {exc}")
         if res.returncode != 0:
             return failed("C probe failed to compile", gcc_stderr=res.stderr)
         try:
-            c_vals = json.loads(subprocess.check_output([exe], text=True, timeout=PROBE_TIMEOUT))
+            probe_res = _run_isolated([exe], timeout=PROBE_TIMEOUT)
+            if probe_res.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    probe_res.returncode, [exe], probe_res.stdout, probe_res.stderr
+                )
+            c_vals = json.loads(probe_res.stdout)
         except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot read C probe result: {exc}")
         if not isinstance(c_vals, dict):

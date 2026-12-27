@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -46,10 +48,13 @@ class GspOracleTests(unittest.TestCase):
 
     def run_oracle(self, c_values=None, report=None):
         output = io.StringIO()
+        replies = [
+            subprocess.CompletedProcess(["gcc"], 0, "", ""),
+            subprocess.CompletedProcess(["probe"], 0, json.dumps(c_values), ""),
+        ]
         with (
             patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
-            patch.object(oracle.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
-            patch.object(oracle.subprocess, "check_output", return_value=json.dumps(c_values)),
+            patch.object(oracle, "_run_isolated", side_effect=replies),
             contextlib.redirect_stdout(output),
         ):
             # Never let a synthetic run touch the repository's conformance record.
@@ -205,11 +210,10 @@ class GspOracleTests(unittest.TestCase):
         with (
             patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
             patch.object(
-                oracle.subprocess,
-                "run",
+                oracle,
+                "_run_isolated",
                 side_effect=subprocess.TimeoutExpired(cmd=["gcc"], timeout=oracle.COMPILE_TIMEOUT),
-            ) as mock_run,
-            patch.object(oracle.subprocess, "check_output") as mock_check_output,
+            ) as mock_iso,
             contextlib.redirect_stdout(output),
         ):
             rc = oracle.main(report_path=self.report)
@@ -218,24 +222,21 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertFalse(result["passed"])
         self.assertIn("cannot run C compiler", result["error"])
-        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), oracle.COMPILE_TIMEOUT)
-        self.assertIs(mock_run.call_args.kwargs.get("check"), False)
-        mock_check_output.assert_not_called()
+        self.assertEqual(mock_iso.call_count, 1)
+        self.assertEqual(mock_iso.call_args.kwargs.get("timeout"), oracle.COMPILE_TIMEOUT)
         self.assertEqual(self.report.read_text(encoding="utf-8"), before)
 
         output = io.StringIO()
         with (
             patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
             patch.object(
-                oracle.subprocess,
-                "run",
-                return_value=subprocess.CompletedProcess([], 0),
-            ) as mock_run,
-            patch.object(
-                oracle.subprocess,
-                "check_output",
-                side_effect=subprocess.TimeoutExpired(cmd=["probe"], timeout=oracle.PROBE_TIMEOUT),
-            ) as mock_check_output,
+                oracle,
+                "_run_isolated",
+                side_effect=[
+                    subprocess.CompletedProcess(["gcc"], 0, "", ""),
+                    subprocess.TimeoutExpired(cmd=["probe"], timeout=oracle.PROBE_TIMEOUT),
+                ],
+            ) as mock_iso,
             contextlib.redirect_stdout(output),
         ):
             rc = oracle.main(report_path=self.report)
@@ -244,9 +245,86 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertFalse(result["passed"])
         self.assertIn("cannot read C probe result", result["error"])
-        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), oracle.COMPILE_TIMEOUT)
-        self.assertEqual(mock_check_output.call_args.kwargs.get("timeout"), oracle.PROBE_TIMEOUT)
+        self.assertEqual(mock_iso.call_count, 2)
+        self.assertEqual(mock_iso.call_args_list[0].kwargs.get("timeout"), oracle.COMPILE_TIMEOUT)
+        self.assertEqual(mock_iso.call_args_list[1].kwargs.get("timeout"), oracle.PROBE_TIMEOUT)
         self.assertEqual(self.report.read_text(encoding="utf-8"), before)
+
+    def test_compile_timeout_kills_surviving_compiler_descendant(self):
+        self.write_tree()
+        rc, _ = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0)
+        before = self.report.read_text(encoding="utf-8")
+
+        fake_bin = self.root / "fake_bin"
+        fake_bin.mkdir()
+        worker_pid_file = self.root / "cc1.pid"
+        worker_code = (
+            f"import os, pathlib, signal, time; "
+            f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            f"time.sleep(60)"
+        )
+        fake_gcc = fake_bin / "gcc"
+        fake_gcc.write_text(
+            f"#!{sys.executable}\n"
+            f"import os, signal, subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-c', {worker_code!r}], "
+            f"stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            f"time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        fake_gcc.chmod(0o755)
+
+        real_popen = subprocess.Popen
+        received_timeouts = []
+
+        def wait_worker_then_timeout(cmd, **kwargs):
+            cmd = [str(fake_gcc), *cmd[1:]] if cmd and cmd[0] == "gcc" else cmd
+            proc = real_popen(cmd, **kwargs)
+            orig_comm = proc.communicate
+
+            def bounded_comm(input=None, timeout=None):
+                received_timeouts.append(timeout)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if worker_pid_file.exists() and worker_pid_file.read_text(encoding="utf-8").strip():
+                        break
+                    time.sleep(0.02)
+                proc.communicate = orig_comm
+                return orig_comm(input=input, timeout=0.05)
+
+            proc.communicate = bounded_comm
+            return proc
+
+        output = io.StringIO()
+        with (
+            patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
+            patch.object(oracle.subprocess, "Popen", side_effect=wait_worker_then_timeout),
+            contextlib.redirect_stdout(output),
+        ):
+            rc = oracle.main(report_path=self.report)
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(received_timeouts, [oracle.COMPILE_TIMEOUT])
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["passed"])
+        self.assertIn("cannot run C compiler", result["error"])
+        self.assertEqual(self.report.read_text(encoding="utf-8"), before)
+
+        worker_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(worker_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive, "compiler descendant ignoring SIGTERM must be killed on timeout")
 
 
 if __name__ == "__main__":
