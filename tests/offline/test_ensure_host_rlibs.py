@@ -914,17 +914,25 @@ class EnsureHostRlibsTests(unittest.TestCase):
     def test_run_timeout_terminates_descendant_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pid_file = Path(td) / "child.pid"
+            ready_file = Path(td) / "child.ready"
             with self.assertRaises(subprocess.TimeoutExpired):
                 _run(
                     [
                         "sh",
                         "-c",
-                        f"(trap '' TERM; exec sleep 60) & echo $! > '{pid_file}'; wait",
+                        '(trap "" TERM; : > "$2"; exec sleep 60) & echo $! > "$1"; wait',
+                        "_",
+                        str(pid_file),
+                        str(ready_file),
                     ],
                     capture_output=True,
                     text=True,
                     timeout=1,
                 )
+            self.assertTrue(
+                ready_file.exists(),
+                "descendant did not install TERM trap before timeout",
+            )
             child = int(pid_file.read_text(encoding="utf-8").strip())
             for _ in range(100):
                 try:
