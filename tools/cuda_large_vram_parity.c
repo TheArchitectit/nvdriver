@@ -96,6 +96,13 @@ static void *must_sym(void *lib, const char *name) {
         }                                                                  \
     } while (0)
 
+static void record_first_rc(int *dst, int rc, const char *what) {
+    if (rc != 0) {
+        fprintf(stderr, "Teardown error %d in %s\n", rc, what);
+        if (*dst == 0) *dst = rc;
+    }
+}
+
 static uint32_t fnv1a_update_u32(uint32_t h, uint32_t v) {
     h ^= v;
     h *= 16777619u;
@@ -196,11 +203,14 @@ int main(int argc, char **argv) {
     void *cublas = open_parity_cublas();
     if (!cublas) {
         fprintf(stderr, "dlopen cuBLAS failed: %s\n", dlerror());
+        dlclose(libcuda);
         return 2;
     }
     void *cufft = open_toolkit_library("libcufft.so.10", "libcufft.so.11", "libcufft.so.12", NULL);
     if (!cufft) {
         fprintf(stderr, "dlopen cuFFT failed: %s\n", dlerror());
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
 
@@ -263,6 +273,8 @@ int main(int argc, char **argv) {
     size_t free_before = 0, total_vram = 0;
     CHECK_CU(cuMemGetInfo(&free_before, &total_vram));
 
+    int rc_teardown = 0;
+
     /* Cards that cannot hold the 4.5 GiB skip Test 1 and still run Tests 2..4. */
     const int vram_4g_skipped = free_before < 3ULL * BUF_BYTES + 64ULL * 1024ULL * 1024ULL;
     size_t free_after = free_before;
@@ -307,6 +319,12 @@ int main(int argc, char **argv) {
         uint32_t *h_win = malloc(WIN_BYTES);
         if (!h_win) {
             fprintf(stderr, "malloc(WIN_BYTES) failed\n");
+            for (int i = 0; i < 3; i++) (void)cuMemFree(bufs[i]);
+            (void)cuModuleUnload(mod);
+            (void)cuCtxDestroy(ctx);
+            dlclose(cufft);
+            dlclose(cublas);
+            dlclose(libcuda);
             return 2;
         }
 
@@ -331,7 +349,7 @@ int main(int argc, char **argv) {
         free(h_win);
 
         for (int i = 0; i < 3; i++) {
-            CHECK_CU(cuMemFree(bufs[i]));
+            record_first_rc(&rc_teardown, cuMemFree(bufs[i]), "cuMemFree(vram_4g)");
         }
         vram_4g_ok = vram_drop_ok && vram_pattern_ok;
     }
@@ -378,6 +396,12 @@ int main(int argc, char **argv) {
         free(hGA);
         free(hGB);
         free(hGC);
+        (void)cublasDestroy(bh);
+        (void)cuModuleUnload(mod);
+        (void)cuCtxDestroy(ctx);
+        dlclose(cufft);
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
     for (size_t i = 0; i < G_ELEMS; i++) {
@@ -434,13 +458,13 @@ int main(int argc, char **argv) {
         gemm2048_digest = fnv1a_update_u32(gemm2048_digest, bits);
     }
 
-    CHECK_CU(cuMemFree(dGC));
-    CHECK_CU(cuMemFree(dGB));
-    CHECK_CU(cuMemFree(dGA));
+    record_first_rc(&rc_teardown, cuMemFree(dGC), "cuMemFree(dGC)");
+    record_first_rc(&rc_teardown, cuMemFree(dGB), "cuMemFree(dGB)");
+    record_first_rc(&rc_teardown, cuMemFree(dGA), "cuMemFree(dGA)");
     free(hGC);
     free(hGB);
     free(hGA);
-    CHECK_LIB(cublasDestroy(bh));
+    record_first_rc(&rc_teardown, cublasDestroy(bh), "cublasDestroy");
     CHECK_CU(cuCtxSetCurrent(ctx));
 
     /* =========================================================================
@@ -462,6 +486,11 @@ int main(int argc, char **argv) {
         free(h3_in);
         free(h3_fwd);
         free(h3_inv);
+        (void)cuModuleUnload(mod);
+        (void)cuCtxDestroy(ctx);
+        dlclose(cufft);
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
     for (size_t i = 0; i < N3; i++) {
@@ -501,9 +530,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    CHECK_LIB(cufftDestroy(plan3));
+    record_first_rc(&rc_teardown, cufftDestroy(plan3), "cufftDestroy");
     CHECK_CU(cuCtxSetCurrent(ctx));
-    CHECK_CU(cuMemFree(d_fft3));
+    record_first_rc(&rc_teardown, cuMemFree(d_fft3), "cuMemFree(d_fft3)");
     free(h3_inv);
     free(h3_fwd);
     free(h3_in);
@@ -519,6 +548,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "malloc for Graph512 failed\n");
         free(h_g0);
         free(h_g_out);
+        (void)cuModuleUnload(mod);
+        (void)cuCtxDestroy(ctx);
+        dlclose(cufft);
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
     for (uint32_t i = 0; i < G_WORDS; i++) {
@@ -596,30 +630,36 @@ int main(int argc, char **argv) {
         graph512_digest = fnv1a_update_u32(graph512_digest, h_g_out[i]);
     }
 
-    CHECK_CU(cuStreamDestroy(stream));
-    CHECK_CU(cuGraphExecDestroy(gexec));
-    CHECK_CU(cuGraphDestroy(graph));
-    CHECK_CU(cuMemFree(d_g1));
-    CHECK_CU(cuMemFree(d_g0));
+    record_first_rc(&rc_teardown, cuStreamDestroy(stream), "cuStreamDestroy");
+    record_first_rc(&rc_teardown, cuGraphExecDestroy(gexec), "cuGraphExecDestroy");
+    record_first_rc(&rc_teardown, cuGraphDestroy(graph), "cuGraphDestroy");
+    record_first_rc(&rc_teardown, cuMemFree(d_g1), "cuMemFree(d_g1)");
+    record_first_rc(&rc_teardown, cuMemFree(d_g0), "cuMemFree(d_g0)");
     free(h_g_out);
     free(h_g0);
 
-    CHECK_CU(cuModuleUnload(mod));
-    CHECK_CU(cuCtxDestroy(ctx));
+    record_first_rc(&rc_teardown, cuModuleUnload(mod), "cuModuleUnload");
+    record_first_rc(&rc_teardown, cuCtxDestroy(ctx), "cuCtxDestroy");
+    dlclose(cufft);
+    dlclose(cublas);
+    dlclose(libcuda);
 
-    int passed = (vram_4g_skipped || vram_4g_ok) && gemm2048_ok && cufft3d_ok && graph512_ok;
+    int passed = (vram_4g_skipped || vram_4g_ok) && gemm2048_ok && cufft3d_ok &&
+                 graph512_ok && rc_teardown == 0;
     printf("{\"passed\":%s,"
            "%s\"vram_total_bytes\":%zu,\"vram_free_before\":%zu,\"vram_free_after\":%zu,"
            "\"vram_4g_ok\":%s,\"vram_4g_digest\":\"0x%08x\","
            "\"gemm2048_ok\":%s,\"gemm2048_digest\":\"0x%08x\","
            "\"cufft3d_ok\":%s,\"cufft3d_digest\":\"0x%08x\","
-           "\"graph512_ok\":%s,\"graph512_digest\":\"0x%08x\"}\n",
+           "\"graph512_ok\":%s,\"graph512_digest\":\"0x%08x\","
+           "\"rc_teardown\":%d}\n",
            passed ? "true" : "false",
            vram_4g_skipped ? "\"vram_4g_skipped\":true," : "",
            total_vram, free_before, free_after,
            vram_4g_ok ? "true" : "false", vram_4g_digest,
            gemm2048_ok ? "true" : "false", gemm2048_digest,
            cufft3d_ok ? "true" : "false", cufft3d_digest,
-           graph512_ok ? "true" : "false", graph512_digest);
+           graph512_ok ? "true" : "false", graph512_digest,
+           rc_teardown);
     return passed ? 0 : 1;
 }
