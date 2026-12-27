@@ -63,14 +63,17 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
     defer_signals = False
     pending_signal = None
 
+    def _raise_signal(signum):
+        if signum == signal.SIGTERM:
+            raise SystemExit(128 + signal.SIGTERM)
+        raise KeyboardInterrupt()
+
     def _on_signal(signum, _frame):
         nonlocal pending_signal
         if defer_signals:
             pending_signal = signum
             return
-        if signum == signal.SIGTERM:
-            raise SystemExit(128 + signal.SIGTERM)
-        raise KeyboardInterrupt()
+        _raise_signal(signum)
 
     proc = None
     try:
@@ -84,19 +87,23 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
         proc = subprocess.Popen(cmd, start_new_session=True)
         defer_signals = False
         if pending_signal is not None:
-            if pending_signal == signal.SIGTERM:
-                raise SystemExit(128 + signal.SIGTERM)
-            raise KeyboardInterrupt()
+            _raise_signal(pending_signal)
         if not _wait_leader_unreaped(proc.pid, timeout):
             raise subprocess.TimeoutExpired(cmd, timeout)
+        defer_signals = True
+        if pending_signal is not None:
+            _raise_signal(pending_signal)
+        proc.wait()
     except BaseException:
         defer_signals = True
         if proc is not None:
             _cleanup_process_group(proc, grace)
         raise
     finally:
+        defer_signals = True
         for sig, prev in prev_handlers.items():
             signal.signal(sig, prev)
-    proc.wait()
+    if pending_signal is not None:
+        _raise_signal(pending_signal)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
