@@ -3181,7 +3181,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.mock_io_map_valid = true;
         M.mock_io_map_owner = gpu_owner;
         M.mock_io_map_phys = 0xd0001000ULL;
-        M.mock_io_map_bytes = PAGE_SIZE;
+        M.mock_io_map_bytes = 2 * PAGE_SIZE;
 
         /* A second GPU file has a distinct owner and must not see gpu_file's mapping */
         struct address_space gpu_mapping2 = { 0 };
@@ -3200,7 +3200,7 @@ TEST_HARNESS_C = textwrap.dedent(
         struct vm_area_struct vma2;
         memset(&vma2, 0, sizeof(vma2));
         vma2.vm_start = 0x70010000UL;
-        vma2.vm_end = 0x70010000UL + PAGE_SIZE;
+        vma2.vm_end = 0x70010000UL + 2 * PAGE_SIZE;
         vma2.vm_flags = VM_SHARED;
         vma2.vm_file = &gpu_file2;
         assert(gpu_misc->fops->mmap(&gpu_file2, &vma2) != 0);
@@ -3211,7 +3211,7 @@ TEST_HARNESS_C = textwrap.dedent(
         struct vm_area_struct vma;
         memset(&vma, 0, sizeof(vma));
         vma.vm_start = 0x70000000UL;
-        vma.vm_end = 0x70000000UL + PAGE_SIZE;
+        vma.vm_end = 0x70000000UL + 2 * PAGE_SIZE;
         vma.vm_flags = VM_SHARED;
         vma.vm_file = &gpu_file;
         assert(gpu_misc->fops->mmap(&gpu_file, &vma) == 0);
@@ -3234,7 +3234,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.unmap_mapping_range_calls == unmaps_before + 1);
         assert(M.last_unmap_mapping == &gpu_mapping);
         assert(M.last_unmap_begin == (loff_t)(vma.vm_pgoff << PAGE_SHIFT));
-        assert(M.last_unmap_len == (loff_t)PAGE_SIZE);
+        assert(M.last_unmap_len == (loff_t)(2 * PAGE_SIZE));
         assert(M.last_unmap_even_cows == 1);
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
         assert(M.vmf_insert_pfn_calls == 1);
