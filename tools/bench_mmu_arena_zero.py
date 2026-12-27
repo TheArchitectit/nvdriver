@@ -60,13 +60,15 @@ def baseline_worktree(base):
    try:
     run_process_group(['git','worktree','remove',*force,str(old)],cwd=ROOT,
                       check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
-                      text=True,timeout=GIT_TIMEOUT)
+                      encoding='utf-8',errors='replace',
+                      env={**os.environ,'LC_ALL':'C'},timeout=GIT_TIMEOUT)
    except subprocess.CalledProcessError as exc:
     if added or old.exists() or 'is not a working tree' not in (exc.stderr or ''):
      raise
    shutil.rmtree(d)
   except (OSError,subprocess.CalledProcessError,subprocess.TimeoutExpired) as exc:
-   message=f'Baseline cleanup failed; inspect worktree {old}: {exc}'
+   detail=f': {exc.stderr.strip()}' if isinstance(exc,subprocess.CalledProcessError) and exc.stderr else ''
+   message=f'Baseline cleanup failed; inspect worktree {old}: {exc}{detail}'
    if primary is None:
     raise RuntimeError(message) from exc
    print(message,file=sys.stderr)

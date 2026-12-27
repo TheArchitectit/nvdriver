@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import io
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -78,15 +79,30 @@ worker.wait()
     def popen_wait_ready(argv,*args,**kwargs):
      proc=real_popen(argv,*args,**kwargs)
      if isinstance(argv,list) and argv[:3]==['git','worktree','add']:
-      ready_deadline=time.monotonic()+5.0
-      while time.monotonic()<ready_deadline:
-       if pid_file.exists():
-        break
-       time.sleep(0.02)
-      else:
-       raise AssertionError('post-checkout hook did not write worker.pid before timeout started')
+      try:
+       ready_deadline=time.monotonic()+5.0
+       while time.monotonic()<ready_deadline:
+        if pid_file.exists():
+         break
+        time.sleep(0.02)
+       else:
+        raise AssertionError('post-checkout hook did not write worker.pid before timeout started')
+      except BaseException:
+       try:
+        os.killpg(proc.pid,signal.SIGKILL)
+       except ProcessLookupError:
+        pass
+       for stream in (proc.stdin,proc.stdout,proc.stderr):
+        if stream is not None:
+         stream.close()
+       try:
+        proc.wait(timeout=5)
+       except subprocess.TimeoutExpired:
+        pass
+       raise
      return proc
     pid=None
+    confirmed_gone=False
     try:
      with (
       patch.object(mod,'ROOT',root),
@@ -102,22 +118,27 @@ worker.wait()
      pid=pid_file.read_text().strip()
      deadline=time.monotonic()+1
      while time.monotonic()<deadline:
-      state=subprocess.run(['ps','-o','stat=','-p',pid],capture_output=True,text=True,timeout=1).stdout.strip()
-      if not state or state.startswith('Z'):
+      probe=subprocess.run(['ps','-o','stat=','-p',pid],capture_output=True,text=True,timeout=1)
+      state=probe.stdout.strip()
+      if probe.stderr.strip() or probe.returncode not in (0,1):
+       self.fail(f'ps probe failed (rc={probe.returncode}): {probe.stderr.strip()}')
+      if (probe.returncode==1 and not state) or (probe.returncode==0 and state.startswith('Z')):
+       confirmed_gone=True
        break
       time.sleep(0.01)
      else:
       self.fail(f'descendant {pid} survived timeout')
     finally:
-     if pid is None and pid_file.exists():
-      text=pid_file.read_text().strip()
-      if text.isdigit():
-       pid=text
-     if pid is not None and pid.isdigit():
-      try:
-       os.kill(int(pid),9)
-      except ProcessLookupError:
-       pass
+     if not confirmed_gone:
+      if pid is None and pid_file.exists():
+       text=pid_file.read_text().strip()
+       if text.isdigit():
+        pid=text
+      if pid is not None and pid.isdigit():
+       try:
+        os.kill(int(pid),signal.SIGKILL)
+       except ProcessLookupError:
+        pass
  def test_unregistered_worktree_failure_removes_temp_dir(self):
   with tempfile.TemporaryDirectory() as tmp:
    root=Path(tmp)/'repo'
