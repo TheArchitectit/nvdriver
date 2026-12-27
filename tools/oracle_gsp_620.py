@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
 # machine that has it instead of silently skipping; OPEN_GPU_ROOT still overrides.
 _REPO_REFERENCE_ROOT = Path(__file__).resolve().parent.parent / "target" / "ref" / "ogkm"
@@ -418,14 +421,16 @@ def main(report_path: str | os.PathLike[str] | None = None) -> int:
             exe,
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True)
-        except (OSError, UnicodeError) as exc:
+            res = subprocess.run(
+                cmd, capture_output=True, text=True, check=False, timeout=COMPILE_TIMEOUT
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot run C compiler: {exc}")
         if res.returncode != 0:
             return failed("C probe failed to compile", gcc_stderr=res.stderr)
         try:
-            c_vals = json.loads(subprocess.check_output([exe], text=True))
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            c_vals = json.loads(subprocess.check_output([exe], text=True, timeout=PROBE_TIMEOUT))
+        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot read C probe result: {exc}")
         if not isinstance(c_vals, dict):
             return failed("C probe result is not a JSON object")
