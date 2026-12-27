@@ -49,6 +49,9 @@ static int g_mod_c = 0, g_mod_d = 0;
 static int g_mem_c = 0, g_mem_d = 0;
 static int g_stream_c = 0, g_stream_d = 0;
 static int g_ev_c = 0, g_ev_d = 0;
+static int g_ctx_bind_calls = 0;
+static int g_last_ctx_failed = 0;
+static int g_bad_op_after_ctx_fail = 0;
 
 CUresult cuInit(unsigned int flags) { (void)flags; return 0; }
 CUresult cuDeviceGetCount(int *c) { *c = 4; return 0; }
@@ -62,6 +65,7 @@ CUresult cuDeviceGetAttribute(int *val, int attr, CUdevice dev) {
 }
 CUresult cuCtxCreate_v2(CUcontext *ctx, unsigned int flags, CUdevice dev) {
     (void)flags; (void)dev;
+    g_last_ctx_failed = 0;
     *ctx = (CUcontext)(uintptr_t)(0x1000 + (++g_ctx_c));
     return 0;
 }
@@ -72,7 +76,18 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
     if (at && g_ctx_d == at) return 700;
     return 0;
 }
-CUresult cuCtxSetCurrent(CUcontext ctx) { (void)ctx; return 0; }
+CUresult cuCtxSetCurrent(CUcontext ctx) {
+    (void)ctx;
+    g_ctx_bind_calls++;
+    int at = env_int("FAIL_CTX_BIND_AT");
+    int from = env_int("FAIL_CTX_BIND_FROM");
+    if ((at && g_ctx_bind_calls == at) || (from && g_ctx_bind_calls >= from)) {
+        g_last_ctx_failed = 1;
+        return 701;
+    }
+    g_last_ctx_failed = 0;
+    return 0;
+}
 CUresult cuCtxSynchronize(void) { return 0; }
 
 CUresult cuModuleLoadData(CUmodule *mod, const void *img) {
@@ -82,6 +97,7 @@ CUresult cuModuleLoadData(CUmodule *mod, const void *img) {
 }
 CUresult cuModuleUnload(CUmodule mod) {
     (void)mod;
+    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_mod_d++;
     int at = env_int("FAIL_MOD_UNLOAD_AT");
     if (at && g_mod_d == at) return 700;
@@ -105,6 +121,7 @@ CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytes, unsigned int flags) 
     return cuMemAlloc_v2(dptr, bytes);
 }
 CUresult cuMemFree_v2(CUdeviceptr dptr) {
+    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_mem_d++;
     free((void *)(uintptr_t)dptr);
     int at = env_int("FAIL_MEM_FREE_AT");
@@ -126,6 +143,7 @@ CUresult cuStreamCreate(CUstream *s, unsigned int flags) {
 }
 CUresult cuStreamDestroy_v2(CUstream s) {
     (void)s;
+    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_stream_d++;
     int at = env_int("FAIL_STREAM_DESTROY_AT");
     if (at && g_stream_d == at) return 700;
@@ -139,6 +157,7 @@ CUresult cuEventCreate(CUevent *e, unsigned int flags) {
 }
 CUresult cuEventDestroy_v2(CUevent e) {
     (void)e;
+    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_ev_d++;
     int at = env_int("FAIL_EV_DESTROY_AT");
     if (at && g_ev_d == at) return 700;
@@ -164,9 +183,9 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned
 
 __attribute__((destructor))
 static void dump_counters(void) {
-    fprintf(stderr, "STUB_COUNTERS ctx=%d/%d mod=%d/%d mem=%d/%d stream=%d/%d ev=%d/%d\n",
+    fprintf(stderr, "STUB_COUNTERS ctx=%d/%d mod=%d/%d mem=%d/%d stream=%d/%d ev=%d/%d bad_after_ctx=%d/0\n",
             g_ctx_c, g_ctx_d, g_mod_c, g_mod_d, g_mem_c, g_mem_d,
-            g_stream_c, g_stream_d, g_ev_c, g_ev_d);
+            g_stream_c, g_stream_d, g_ev_c, g_ev_d, g_bad_op_after_ctx_fail);
 }
 """
 
@@ -222,15 +241,18 @@ class CudaDynamicScaleStressTests(unittest.TestCase):
         )
         return res, json.loads(res.stdout)
 
-    def _assert_all_balanced(self, stderr: str) -> dict[str, str]:
+    def _counters(self, stderr: str) -> dict[str, str]:
         for line in stderr.splitlines():
             if line.startswith("STUB_COUNTERS "):
-                f = dict(item.split("=", 1) for item in line.split()[1:])
-                for k, v in f.items():
-                    c, d = v.split("/")
-                    self.assertEqual(c, d, f"leaked {k}: {line}")
-                return f
+                return dict(item.split("=", 1) for item in line.split()[1:])
         self.fail(f"missing STUB_COUNTERS in stderr: {stderr!r}")
+
+    def _assert_all_balanced(self, stderr: str) -> dict[str, str]:
+        f = self._counters(stderr)
+        for k, v in f.items():
+            c, d = v.split("/")
+            self.assertEqual(c, d, f"leaked {k}: {f}")
+        return f
 
     def test_baseline_passes_all_4_phases_with_zero_leaks(self) -> None:
         res, report = self._run()
@@ -268,6 +290,26 @@ class CudaDynamicScaleStressTests(unittest.TestCase):
                 self.assertEqual(report["rc_teardown"], 700)
                 self.assertEqual(report["failed_step"], want_step)
                 self._assert_all_balanced(res.stderr)
+
+    def test_failed_ctx_bind_skips_ctx_ops_destroys_contexts_and_skips_later_phases(self) -> None:
+        cases = (
+            ({"FAIL_CTX_BIND_FROM": "1925"}, "phase1_free_ctx", "4/4", "640/0", "4/0"),
+            ({"FAIL_CTX_BIND_AT": "2665"}, "phase2_free_ctx", "4/4", "688/687", "4/4"),
+            ({"FAIL_CTX_BIND_AT": "2713"}, "base_cleanup_ctx", "4/4", "688/688", "4/3"),
+            ({"FAIL_CTX_BIND_AT": "2765"}, "phase3_cleanup_ctx", "28/28", "712/711", "28/27"),
+        )
+        for extra_env, want_step, want_ctx, want_mem, want_mod in cases:
+            with self.subTest(want_step=want_step):
+                res, report = self._run(extra_env)
+                self.assertEqual(res.returncode, 1)
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["rc_teardown"], 701)
+                self.assertEqual(report["failed_step"], want_step)
+                f = self._counters(res.stderr)
+                self.assertEqual(f["ctx"], want_ctx, f)
+                self.assertEqual(f["mem"], want_mem, f)
+                self.assertEqual(f["mod"], want_mod, f)
+                self.assertEqual(f["bad_after_ctx"], "0/0", f)
 
 
 if __name__ == "__main__":
