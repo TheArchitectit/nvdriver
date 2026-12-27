@@ -897,8 +897,10 @@ mod tests {
         assert!(Layout::from_base(0x1001).is_err());
         // Crosses the 2 MiB window boundary (0x1fa000 + 7 * 4096 == 0x201000 > 0x200000).
         assert!(Layout::from_base(0x001f_a000).is_err());
-        // Completion VA (base + 4 * 4096) reaches 1 << 40.
+        // Completion VA (base + 4 * 4096) reaches 1 << 40 (and crosses 2 MiB), and
+        // (1 << 40) + 0x1000 stays within its 2 MiB window so only the 40-bit guard rejects it.
         assert!(Layout::from_base((1u64 << 40) - PAGE * 4).is_err());
+        assert!(Layout::from_base((1u64 << 40) + 0x1000).is_err());
         assert!(Layout::from_base(u64::MAX - 0xfff).is_err());
 
         let layout = Layout::from_base(0x0010_0000).expect("valid aligned base");
@@ -1091,12 +1093,39 @@ mod tests {
             Err(Error::State)
         );
 
-        // Inspect page-table walks for RO Code and RW Output buffers.
+        // Inspect page-table walks for RO Code and RW Output buffers and verify Volta PTE encoding.
+        let code_dma = vm.buffer_dma_address(Role::Code).expect("code_dma");
         let code_walk = vm.inspect_mapping(Role::Code).expect("inspect Code");
         let out_walk = vm.inspect_mapping(Role::Output).expect("inspect Output");
-        assert_ne!(code_walk[4], 0);
-        assert_ne!(out_walk[4], 0);
-        assert_ne!(code_walk[4], out_walk[4]);
+        let expected_code_pte = mmu::encode_pte(
+            Architecture::Volta,
+            Pte {
+                address: code_dma,
+                aperture: Aperture::SystemCoherent,
+                protection: Protection::ReadOnly,
+                cached: true,
+                access_counters_disabled: false,
+            },
+            PAGE,
+        )
+        .unwrap();
+        let expected_out_pte = mmu::encode_pte(
+            Architecture::Volta,
+            Pte {
+                address: out_dma,
+                aperture: Aperture::SystemCoherent,
+                protection: Protection::ReadWrite,
+                cached: true,
+                access_counters_disabled: false,
+            },
+            PAGE,
+        )
+        .unwrap();
+        assert_eq!(code_walk[4], expected_code_pte);
+        assert_eq!(out_walk[4], expected_out_pte);
+        // Volta format-2 PTE bit 6 is READ_ONLY: set for Code, clear for Output.
+        assert_eq!((code_walk[4] >> 6) & 1, 1);
+        assert_eq!((out_walk[4] >> 6) & 1, 0);
 
         // Verify commit_ramfc rejects unaligned and VM-owned offsets, and commits valid words.
         assert_eq!(
