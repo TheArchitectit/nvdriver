@@ -45,13 +45,17 @@ class ReviewRegressionTests(unittest.TestCase):
   add,remove=[call.args[0] for call in git.call_args_list]
   self.assertEqual(remove,['git','worktree','remove','--force','--force',add[4]])
   self.assertFalse(Path(add[4]).parent.exists())
+ def _isolated_git_env(self):
+  env={k:v for k,v in fixture_env().items() if k!='GIT_CONFIG_PARAMETERS'}
+  env.update({'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_COUNT':'0'})
+  return env
  def test_checkout_timeout_stops_real_git_hook_descendant(self):
   with tempfile.TemporaryDirectory() as tmp:
    root=Path(tmp)/'repo'
    workspace=Path(tmp)/'bench'
    pid_file=Path(tmp)/'worker.pid'
-   env={**fixture_env(),'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_COUNT':'0'}
-   with patch.dict(os.environ,env,clear=True):
+   tmp_pid=Path(tmp)/'worker.pid.tmp'
+   with patch.dict(os.environ,self._isolated_git_env(),clear=True):
     subprocess.run(['git','init','-q',str(root)],check=True,timeout=10)
     def git(*args):
      return subprocess.run(['git',*args],cwd=root,check=True,capture_output=True,timeout=10)
@@ -61,33 +65,77 @@ class ReviewRegressionTests(unittest.TestCase):
         'commit','--allow-empty','-qm','fixture')
     hook=hooks/'post-checkout'
     hook.write_text(f"""#!{sys.executable}
-import subprocess, sys
+import os, subprocess, sys
 from pathlib import Path
 worker=subprocess.Popen([sys.executable,'-c','import time; time.sleep(8)'])
-Path({str(pid_file)!r}).write_text(str(worker.pid))
+Path({str(tmp_pid)!r}).write_text(str(worker.pid))
+os.replace({str(tmp_pid)!r}, {str(pid_file)!r})
 worker.wait()
 """)
     hook.chmod(0o700)
     workspace.mkdir()
+    real_popen=subprocess.Popen
+    def popen_wait_ready(argv,*args,**kwargs):
+     proc=real_popen(argv,*args,**kwargs)
+     if isinstance(argv,list) and argv[:3]==['git','worktree','add']:
+      ready_deadline=time.monotonic()+5.0
+      while time.monotonic()<ready_deadline:
+       if pid_file.exists():
+        break
+       time.sleep(0.02)
+      else:
+       raise AssertionError('post-checkout hook did not write worker.pid before timeout started')
+     return proc
+    pid=None
+    try:
+     with (
+      patch.object(mod,'ROOT',root),
+      patch.object(mod,'GIT_TIMEOUT',1),
+      patch.object(mod.tempfile,'mkdtemp',return_value=str(workspace)),
+      patch.object(subprocess,'Popen',side_effect=popen_wait_ready),
+      self.assertRaises(subprocess.TimeoutExpired),
+     ):
+      with mod.baseline_worktree('HEAD'):
+       self.fail('checkout timed out')
+     self.assertFalse(workspace.exists())
+     self.assertNotIn(os.fsencode(workspace),git('worktree','list','--porcelain').stdout)
+     pid=pid_file.read_text().strip()
+     deadline=time.monotonic()+1
+     while time.monotonic()<deadline:
+      state=subprocess.run(['ps','-o','stat=','-p',pid],capture_output=True,text=True,timeout=1).stdout.strip()
+      if not state or state.startswith('Z'):
+       break
+      time.sleep(0.01)
+     else:
+      self.fail(f'descendant {pid} survived timeout')
+    finally:
+     if pid is None and pid_file.exists():
+      text=pid_file.read_text().strip()
+      if text.isdigit():
+       pid=text
+     if pid is not None and pid.isdigit():
+      try:
+       os.kill(int(pid),9)
+      except ProcessLookupError:
+       pass
+ def test_unregistered_worktree_failure_removes_temp_dir(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/'repo'
+   workspace=Path(tmp)/'bench'
+   with patch.dict(os.environ,self._isolated_git_env(),clear=True):
+    subprocess.run(['git','init','-q',str(root)],check=True,timeout=10)
+    blob=subprocess.run(
+     ['git','hash-object','-w','--stdin'],cwd=root,input=b'blob\n',check=True,capture_output=True,timeout=10
+    ).stdout.decode().strip()
+    workspace.mkdir()
     with (
      patch.object(mod,'ROOT',root),
-     patch.object(mod,'GIT_TIMEOUT',1),
      patch.object(mod.tempfile,'mkdtemp',return_value=str(workspace)),
-     self.assertRaises(subprocess.TimeoutExpired),
+     self.assertRaises(subprocess.CalledProcessError),
     ):
-     with mod.baseline_worktree('HEAD'):
-      self.fail('checkout timed out')
+     with mod.baseline_worktree(blob):
+      self.fail('blob id cannot be checked out as a worktree')
     self.assertFalse(workspace.exists())
-    self.assertNotIn(os.fsencode(workspace),git('worktree','list','--porcelain').stdout)
-   pid=pid_file.read_text()
-   deadline=time.monotonic()+1
-   while time.monotonic()<deadline:
-    state=subprocess.run(['ps','-o','stat=','-p',pid],capture_output=True,text=True,timeout=1).stdout.strip()
-    if not state or state.startswith('Z'):
-     break
-    time.sleep(0.01)
-   else:
-    self.fail(f'descendant {pid} survived timeout')
  def test_removal_failure_keeps_path_and_primary_error(self):
   timeout=subprocess.TimeoutExpired('git worktree remove',1)
   for primary in (None,ValueError('build failed')):
