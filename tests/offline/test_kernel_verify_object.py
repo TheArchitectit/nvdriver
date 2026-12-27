@@ -34,20 +34,20 @@ def _wait_leader_without_reap(pid: int, grace: float) -> bool:
         time.sleep(0.05)
 
 
-def _stop_group(proc: subprocess.Popen[str]) -> None:
+def _stop_group(proc: subprocess.Popen[str], grace: float = TERM_GRACE) -> None:
     if proc.returncode is not None:
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    if not _wait_leader_without_reap(proc.pid, TERM_GRACE):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    _wait_leader_without_reap(proc.pid, grace)
     try:
-        proc.wait(timeout=TERM_GRACE)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         pass
 
@@ -227,6 +227,60 @@ class VerifyObjectTests(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Rust object not found", proc.stderr)
+
+    def test_timeout_kills_surviving_descendant_after_leader_exits(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desc_pid_file = pathlib.Path(tmp) / "desc.pid"
+            desc_code = (
+                f"import os, pathlib, signal, time; "
+                f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"pathlib.Path({str(desc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+                f"time.sleep(60)"
+            )
+            leader_code = (
+                f"import os, signal, subprocess, sys, time; "
+                f"subprocess.Popen([sys.executable, '-c', {desc_code!r}], "
+                f"stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                f"signal.signal(signal.SIGTERM, lambda *_: os._exit(0)); "
+                f"time.sleep(60)"
+            )
+            real_popen = subprocess.Popen
+            received_timeouts: list[float | None] = []
+
+            def wait_ready_then_timeout(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                orig_comm = proc.communicate
+
+                def bounded_comm(input=None, timeout=None):
+                    received_timeouts.append(timeout)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if desc_pid_file.exists() and desc_pid_file.read_text(encoding="utf-8").strip():
+                            break
+                        time.sleep(0.02)
+                    proc.communicate = orig_comm
+                    return orig_comm(input=input, timeout=0.05)
+
+                proc.communicate = bounded_comm
+                return proc
+
+            with mock.patch.object(subprocess, "Popen", side_effect=wait_ready_then_timeout):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _run_verify([sys.executable, "-c", leader_code], timeout=10)
+            self.assertEqual(received_timeouts, [10])
+            desc_pid = int(desc_pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 3.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(desc_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.02)
+            self.assertFalse(alive, "descendant ignoring SIGTERM must be killed by SIGKILL")
 
     def test_live_built_artifacts_if_present(self) -> None:
         if not (MOD.DEFAULT_OBJ.is_file() and MOD.DEFAULT_MODULE.is_file()):
