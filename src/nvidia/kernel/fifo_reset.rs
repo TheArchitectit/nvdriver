@@ -444,6 +444,7 @@ mod tests {
         // SAFETY: Single-threaded host unit test owns `gv100.pci` and the mock MMIO fixture.
         unsafe {
             assert_eq!(nv_rs_pci_bus_master(gv100.pci, true), 0);
+            fixture_mmio_set(0x88004, 0x0000_0004);
             fixture_mmio_set(0x200, 0x0000_0301);
         }
 
