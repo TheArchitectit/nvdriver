@@ -337,3 +337,352 @@ impl<R: FaultRegisters> Backing for LinuxFaultRing<R> {
             .publish_get(index)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::c_void;
+    use nv_rs_core::gpu::{registers::RegisterIo, RuntimeVariant};
+    use std::{cell::Cell, rc::Rc, vec::Vec};
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_live_dma() -> u32;
+        fn fixture_fail_context_closes(count: u32);
+    }
+
+    struct MockRegIo {
+        writes: Vec<(u32, u32)>,
+        fail_write: Option<NvStatus>,
+    }
+
+    impl MockRegIo {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                fail_write: None,
+            }
+        }
+    }
+
+    impl RegisterIo for MockRegIo {
+        fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+            Err(NvStatus::NOT_SUPPORTED)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes.push((offset, value));
+            match self.fail_write {
+                Some(status) => Err(status),
+                None => Ok(()),
+            }
+        }
+    }
+
+    struct TrackedRegs {
+        drops: Rc<Cell<u32>>,
+        clears: u32,
+        published: Vec<u32>,
+        fail_clear: Option<NvStatus>,
+        fail_publish: Option<NvStatus>,
+    }
+
+    impl TrackedRegs {
+        fn new(drops: Rc<Cell<u32>>) -> Self {
+            Self {
+                drops,
+                clears: 0,
+                published: Vec::new(),
+                fail_clear: None,
+                fail_publish: None,
+            }
+        }
+    }
+
+    impl Drop for TrackedRegs {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    impl FaultRegisters for TrackedRegs {
+        fn clear_nonreplayable_interrupt(&mut self) -> Result<(), NvStatus> {
+            self.clears += 1;
+            match self.fail_clear {
+                Some(status) => Err(status),
+                None => Ok(()),
+            }
+        }
+        fn publish_get(&mut self, index: u32) -> Result<(), NvStatus> {
+            self.published.push(index);
+            match self.fail_publish {
+                Some(status) => Err(status),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn open_test_dma() -> (*mut c_void, LinuxDma) {
+        // SAFETY: `fixture_pci_create` allocates a valid host-mock PCI lease for this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: `pci` is a live mock PCI lease with a 40-bit DMA mask configured by the fixture.
+        let dma = unsafe { LinuxDma::from_owned_pci(pci, 40) }.expect("open mock dma");
+        (pci, dma)
+    }
+
+    #[test]
+    fn gv100_registers_validates_variant_alignment_overflow_and_masks_get() {
+        for variant in [RuntimeVariant::Vf, RuntimeVariant::PfKernelOnly] {
+            let io = MockRegIo::new();
+            let (status, returned) = match Gv100Registers::new(io, 0, variant) {
+                Ok(_) => panic!("non-PF-monolithic variant must fail"),
+                Err(err) => err,
+            };
+            assert_eq!(status, NvStatus::NOT_SUPPORTED);
+            assert!(returned.writes.is_empty());
+        }
+
+        for bad_delta in [u32::MAX, 0xffff_f000, 1, 2, 3, 0x1001] {
+            let io = MockRegIo::new();
+            let (status, returned) =
+                match Gv100Registers::new(io, bad_delta, RuntimeVariant::PfMonolithic) {
+                    Ok(_) => panic!("bad fb_delta {bad_delta:#x} must fail"),
+                    Err(err) => err,
+                };
+            assert_eq!(status, NvStatus::INVALID_ARGUMENT);
+            assert!(returned.writes.is_empty());
+        }
+
+        let mut regs = Gv100Registers::new(MockRegIo::new(), 0x1000, RuntimeVariant::PfMonolithic)
+            .ok()
+            .expect("aligned PfMonolithic");
+        assert_eq!(regs.clear_nonreplayable_interrupt(), Ok(()));
+        assert!(regs.io.writes.is_empty());
+
+        // Top two bits of index are masked off when publishing GET.
+        assert_eq!(regs.publish_get(0xc000_0042), Ok(()));
+        assert_eq!(regs.io.writes, [(0x101e2c, 0x42)]);
+
+        regs.io.fail_write = Some(INVALID_STATE);
+        assert_eq!(regs.publish_get(0x7), Err(INVALID_STATE));
+        let io = regs.into_io();
+        assert_eq!(io.writes, [(0x101e2c, 0x42), (0x101e2c, 0x7)]);
+    }
+
+    #[test]
+    fn prepare_rejects_out_of_range_entries_and_rounds_unpublished_extent() {
+        let max_entries = 16 * 1024 * 1024 / 32;
+        for bad_entries in [0u32, max_entries + 1] {
+            let (pci, dma) = open_test_dma();
+            let (err, mut ring) = match LinuxFaultRing::<TrackedRegs>::prepare(dma, bad_entries) {
+                Ok(_) => panic!("invalid entry count {bad_entries} must fail"),
+                Err(pair) => pair,
+            };
+            assert_eq!(err, Error::Invalid);
+            assert_eq!(ring.dma_address(), Err(Error::State));
+            assert_eq!(ring.unpublished_extent(), Err(Error::State));
+            assert_eq!(ring.flush_unpublished_cpu_writes(), Err(Error::State));
+            let drops = Rc::new(Cell::new(0));
+            // SAFETY: testing refusal of activation on an unallocated ring; no hardware is armed.
+            let activate_err = unsafe { ring.activate(TrackedRegs::new(drops.clone())) };
+            match activate_err {
+                Err((Error::State, regs)) => {
+                    assert_eq!(drops.get(), 0);
+                    drop(regs);
+                    assert_eq!(drops.get(), 1);
+                }
+                _ => panic!("activate must reject unallocated ring"),
+            }
+            assert_eq!(ring.close_unpublished(), Ok(()));
+            assert_eq!(ring.close_unpublished(), Err(Error::State));
+            assert_eq!(
+                // SAFETY: `fixture_live_dma` reads a plain test counter.
+                unsafe { fixture_live_dma() },
+                0
+            );
+            // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+
+        // 1 entry = 32 bytes logical -> rounded up to 4096 bytes DMA backing.
+        let (pci, dma) = open_test_dma();
+        let mut ring = LinuxFaultRing::<TrackedRegs>::prepare(dma, 1)
+            .ok()
+            .expect("prepare 1 entry");
+        assert_eq!(ring.logical_bytes(), 32);
+        let addr = ring.dma_address().expect("dma_address");
+        assert_eq!(ring.unpublished_extent(), Ok((addr, 4096)));
+        assert_eq!(ring.flush_unpublished_cpu_writes(), Ok(()));
+        assert_eq!(ring.close_unpublished(), Ok(()));
+        assert_eq!(ring.dma_address(), Err(Error::State));
+        assert_eq!(ring.unpublished_extent(), Err(Error::State));
+        assert_eq!(
+            // SAFETY: `fixture_live_dma` reads a plain test counter.
+            unsafe { fixture_live_dma() },
+            0
+        );
+        // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+
+        // 129 entries = 4128 bytes logical -> rounded up to 8192 bytes DMA backing.
+        let (pci2, dma2) = open_test_dma();
+        let mut ring2 = LinuxFaultRing::<TrackedRegs>::prepare(dma2, 129)
+            .ok()
+            .expect("prepare 129 entries");
+        assert_eq!(ring2.logical_bytes(), 129 * 32);
+        let addr2 = ring2.dma_address().expect("dma_address2");
+        assert_eq!(ring2.unpublished_extent(), Ok((addr2, 8192)));
+        assert_eq!(ring2.close_unpublished(), Ok(()));
+        // SAFETY: `pci2` was allocated by `fixture_pci_create` and all DMA contexts are closed.
+        assert_eq!(unsafe { fixture_pci_close(pci2) }, 0);
+    }
+
+    #[test]
+    fn active_backing_protocol_enforces_order_and_clears_entire_packet() {
+        let (pci, dma) = open_test_dma();
+        let mut ring = LinuxFaultRing::<TrackedRegs>::prepare(dma, 4)
+            .ok()
+            .expect("prepare 4 entries");
+        assert_eq!(ring.entries(), 4);
+
+        // Before activation, every Backing operation fails with INVALID_STATE.
+        assert_eq!(ring.clear_nonreplayable_interrupt(), Err(INVALID_STATE));
+        assert_eq!(ring.header(0), Err(INVALID_STATE));
+        assert_eq!(ring.acquire_payload(0), Err(INVALID_STATE));
+        assert_eq!(ring.packet(0), Err(INVALID_STATE));
+        assert_eq!(ring.clear_packet(0), Err(INVALID_STATE));
+        assert_eq!(ring.release_writes(), Err(INVALID_STATE));
+        assert_eq!(ring.publish_get(0), Err(INVALID_STATE));
+
+        let drops = Rc::new(Cell::new(0));
+        // SAFETY: unit test drives the mock DMA ring sequentially with no concurrent hardware producer.
+        unsafe { ring.activate(TrackedRegs::new(drops.clone())) }
+            .ok()
+            .expect("activate");
+        assert_eq!(ring.unpublished_extent(), Err(Error::State));
+        assert_eq!(ring.flush_unpublished_cpu_writes(), Err(Error::State));
+        assert_eq!(ring.close_unpublished(), Err(Error::State));
+
+        // Double activation returns the second register owner untouched.
+        let drops2 = Rc::new(Cell::new(0));
+        // SAFETY: verifying double-activate rejection on an already active ring.
+        match unsafe { ring.activate(TrackedRegs::new(drops2.clone())) } {
+            Err((Error::State, regs2)) => {
+                assert_eq!(drops.get(), 0);
+                assert_eq!(drops2.get(), 0);
+                drop(regs2);
+                assert_eq!(drops2.get(), 1);
+            }
+            _ => panic!("second activate must fail"),
+        }
+
+        // Out-of-range slot index is rejected.
+        assert_eq!(ring.header(4), Err(INVALID_STATE));
+        assert_eq!(ring.clear_packet(4), Err(INVALID_STATE));
+        assert_eq!(ring.publish_get(4), Err(INVALID_STATE));
+
+        // Zeroed slot has valid bit clear -> acquire/packet/clear all reject.
+        assert_eq!(ring.header(1), Ok(0));
+        assert_eq!(ring.acquire_payload(1), Err(INVALID_STATE));
+        assert_eq!(ring.packet(1), Err(INVALID_STATE));
+        assert_eq!(ring.clear_packet(1), Err(INVALID_STATE));
+
+        // Populate slot 2 with a complete valid packet (bit 31 set in word 7).
+        let expected = [
+            0x1111_0001u32,
+            0x2222_0002,
+            0x3333_0003,
+            0x4444_0004,
+            0x5555_0005,
+            0x6666_0006,
+            0x7777_0007,
+            0x8000_0008,
+        ];
+        {
+            let b = ring.backing.expect("backing");
+            let m = ring.mapping.expect("mapping");
+            for (word, &val) in expected.iter().enumerate() {
+                let off = 2u64 * 32 + (word as u64) * 4;
+                // SAFETY: `off` is within slot 2 of the live mock coherent DMA mapping and no
+                // hardware producer runs during this unit test.
+                unsafe { ring.dma.write_shared_word(&b, &m, off, val.to_le()) }
+                    .expect("seed packet word");
+            }
+        }
+
+        assert_eq!(ring.header(2), Ok(expected[7]));
+        // Packet read requires acquire_payload on the same index first.
+        assert_eq!(ring.packet(2), Err(INVALID_STATE));
+        assert_eq!(ring.acquire_payload(1), Err(INVALID_STATE));
+        assert_eq!(ring.acquire_payload(2), Ok(()));
+        assert_eq!(ring.packet(1), Err(INVALID_STATE));
+        assert_eq!(ring.packet(2), Ok(Packet(expected)));
+
+        // clear_packet zeroes all 8 words and clears readable/acquired state.
+        assert_eq!(ring.clear_packet(2), Ok(()));
+        assert_eq!(ring.packet(2), Err(INVALID_STATE));
+        assert_eq!(ring.acquire_payload(2), Err(INVALID_STATE));
+        for word in 0..8 {
+            assert_eq!(ring.read_word(2, word), Ok(0));
+        }
+
+        assert_eq!(ring.release_writes(), Ok(()));
+        assert_eq!(ring.clear_nonreplayable_interrupt(), Ok(()));
+        assert_eq!(ring.publish_get(2), Ok(()));
+
+        // Propagate register errors from FaultRegisters.
+        {
+            let regs = ring.registers.as_mut().expect("active regs");
+            regs.fail_clear = Some(NvStatus(0x3f));
+            regs.fail_publish = Some(INVALID_STATE);
+        }
+        assert_eq!(ring.clear_nonreplayable_interrupt(), Err(NvStatus(0x3f)));
+        assert_eq!(ring.publish_get(3), Err(INVALID_STATE));
+
+        // Quiescence close retries cleanly after a transient DMA context close failure,
+        // keeping registers alive until cleanup succeeds and blocking reactivation.
+        // SAFETY: `fixture_fail_context_closes` configures the single-threaded mock DMA fixture.
+        unsafe { fixture_fail_context_closes(1) };
+        // SAFETY: no producer or IRQ runs in this unit test.
+        let first_close = unsafe { ring.close_after_quiescence() };
+        assert!(matches!(first_close, Err(Error::Dma(_))));
+        assert_eq!(drops.get(), 0);
+        assert_eq!(ring.header(0), Err(INVALID_STATE));
+
+        // Reactivation is permanently forbidden once retiring.
+        let drops3 = Rc::new(Cell::new(0));
+        // SAFETY: verifying retiring ring refuses reactivation.
+        match unsafe { ring.activate(TrackedRegs::new(drops3.clone())) } {
+            Err((Error::State, regs3)) => drop(regs3),
+            _ => panic!("retiring ring must refuse reactivation"),
+        }
+        assert_eq!(drops3.get(), 1);
+
+        // Retry succeeds and returns the retained register owner.
+        // SAFETY: retrying quiescence close under the same mock quiescence.
+        let returned = unsafe { ring.close_after_quiescence() }
+            .expect("retry close")
+            .expect("returned regs");
+        assert_eq!(returned.clears, 2);
+        assert_eq!(returned.published, [2, 3]);
+        assert_eq!(drops.get(), 0);
+        drop(returned);
+        assert_eq!(drops.get(), 1);
+
+        // Second quiescence close after closed returns Error::State.
+        // SAFETY: verifying already-closed ring returns Error::State.
+        assert!(matches!(
+            unsafe { ring.close_after_quiescence() },
+            Err(Error::State)
+        ));
+        assert_eq!(
+            // SAFETY: `fixture_live_dma` reads a plain test counter.
+            unsafe { fixture_live_dma() },
+            0
+        );
+        // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+}
+
