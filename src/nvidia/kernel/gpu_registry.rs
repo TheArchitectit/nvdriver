@@ -300,7 +300,7 @@ mod tests {
 
     struct MockGpu {
         pci: *mut c_void,
-        storage: Box<MaybeUninit<KernelGpu>>,
+        storage: Option<Box<MaybeUninit<KernelGpu>>>,
         published_key: Option<Key>,
         removed: bool,
     }
@@ -338,14 +338,17 @@ mod tests {
             unsafe { nv_rs_gpu_set_probe_identity(storage.as_mut_ptr(), 0, bus, 0, 0, 0) };
             Self {
                 pci,
-                storage,
+                storage: Some(storage),
                 published_key: None,
                 removed: false,
             }
         }
 
         fn gpu_ptr(&mut self) -> *mut KernelGpu {
-            self.storage.as_mut_ptr()
+            self.storage
+                .as_mut()
+                .expect("MockGpu storage live")
+                .as_mut_ptr()
         }
 
         fn lease(&mut self) -> GpuLease {
@@ -380,7 +383,17 @@ mod tests {
         fn drop(&mut self) {
             if let Some(key) = self.published_key.take() {
                 // SAFETY: Retires any published slot so global `REGISTRY` stays clean on panic.
-                let _ = unsafe { nv_rs_gpu_registry_retire(self.gpu_ptr(), &key) };
+                let retire_rc = unsafe { nv_rs_gpu_registry_retire(self.gpu_ptr(), &key) };
+                if retire_rc != 0 {
+                    // Keep backing storage alive if the registry still holds a reference.
+                    if let Some(storage) = self.storage.take() {
+                        core::mem::forget(storage);
+                    }
+                    if !std::thread::panicking() {
+                        panic!("nv_rs_gpu_registry_retire failed in Drop: {retire_rc}");
+                    }
+                    return;
+                }
                 self.removed = true;
             }
             if !self.removed {
@@ -395,8 +408,13 @@ mod tests {
                 fixture_pci_remove(self.pci);
                 fixture_pci_close(self.pci)
             };
-            if !std::thread::panicking() {
-                assert_eq!(close_rc, 0, "fixture_pci_close failed: {close_rc}");
+            if close_rc != 0 {
+                if let Some(storage) = self.storage.take() {
+                    core::mem::forget(storage);
+                }
+                if !std::thread::panicking() {
+                    panic!("fixture_pci_close failed: {close_rc}");
+                }
             }
         }
     }
@@ -539,11 +557,15 @@ mod tests {
         drop(acquired);
         drop(lease_unpub);
 
-        // Publishing gpu_b advances generation strictly past key_a; stale key_a still fails.
+        // Publishing gpu_b reuses the retired slot and advances generation strictly past key_a;
+        // stale key_a must fail against the reused occupied slot.
         let key_b = gpu_b.publish().expect("publish gpu_b");
+        assert_eq!(key_b.index(), key_a.index());
         assert!(key_b.generation() > key_a.generation());
-        // SAFETY: Stale generation key_a must not acquire gpu_b even if slot index was reused.
-        assert_eq!(unsafe { acquire(key_a).err() }, Some(-19));
+        // SAFETY: Single-threaded host test owns all published `MockGpu` storage; `acquire` checks
+        // slot generation before returning a lease.
+        let stale_acquire = unsafe { acquire(key_a) };
+        assert_eq!(stale_acquire.err(), Some(-19));
         assert_eq!(gpu_b.retire(key_b), 0);
     }
 }
