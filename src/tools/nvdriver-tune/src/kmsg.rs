@@ -34,6 +34,27 @@ pub struct FaultEvent {
     pub kind: FaultKind,
 }
 
+/// Returns the fault-detail portion of an Xid suffix after `<xid>` and optional
+/// `pid=<pid>, name=<comm>, ` process metadata so process names cannot spoof
+/// fault tokens such as `PGRAPH` or `ExDetail`.
+fn xid_fault_detail(after: &str) -> &str {
+    let rest = after
+        .trim_start()
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start()
+        .strip_prefix(',')
+        .unwrap_or("")
+        .trim_start();
+    let mut detail = rest;
+    while detail.starts_with("pid=") || detail.starts_with("name=") {
+        match detail.split_once(',') {
+            Some((_, tail)) => detail = tail.trim_start(),
+            None => return "",
+        }
+    }
+    detail
+}
+
 fn classify_xid(after: &str) -> Option<FaultKind> {
     let xid_str = after
         .trim()
@@ -46,7 +67,8 @@ fn classify_xid(after: &str) -> Option<FaultKind> {
         48 => {
             // `rmapi_node.c` logs SM ECC Xid 48 with `ExDetail` or `PGRAPH`;
             // framebuffer DBE Xid 48 logs without those tokens.
-            if after.contains("ExDetail") || after.contains("PGRAPH") {
+            let detail = xid_fault_detail(after);
+            if detail.contains("ExDetail") || detail.contains("PGRAPH") {
                 Some(FaultKind::SmFault { xid })
             } else {
                 Some(FaultKind::HbmEccXid { xid })
@@ -442,6 +464,53 @@ mod tests {
                     kind: FaultKind::HbmEccXid { xid: 63 },
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn xid48_ignores_process_name_tokens_and_matches_fault_details() {
+        for proc_name in ["PGRAPH", "ExDetail"] {
+            let hbm_line = format!(
+                "3,300,10000,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name={proc_name}, An uncorrectable DBE has been detected"
+            );
+            assert_eq!(
+                parse_kmsg_line(&hbm_line),
+                Some(FaultEvent {
+                    bdf: Some("0000:81:00".into()),
+                    gpu_id: None,
+                    kmsg_ts_us: Some(10000),
+                    kind: FaultKind::HbmEccXid { xid: 48 },
+                }),
+                "process name {proc_name} must not spoof SmFault"
+            );
+        }
+
+        let no_detail =
+            "3,301,10001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=PGRAPH";
+        assert_eq!(
+            parse_kmsg_line(no_detail).map(|e| e.kind),
+            Some(FaultKind::HbmEccXid { xid: 48 })
+        );
+
+        let real_pgraph =
+            "3,302,10002,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=worker, PGRAPH fatal exception";
+        assert_eq!(
+            parse_kmsg_line(real_pgraph).map(|e| e.kind),
+            Some(FaultKind::SmFault { xid: 48 })
+        );
+
+        let real_exdetail =
+            "3,303,10003,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=worker, Channel 00000001, ExDetail 0x100020";
+        assert_eq!(
+            parse_kmsg_line(real_exdetail).map(|e| e.kind),
+            Some(FaultKind::SmFault { xid: 48 })
+        );
+
+        let bare_pgraph =
+            "3,304,10004,-;NVRM: Xid (PCI:0000:81:00.0): 48, PGRAPH fatal exception";
+        assert_eq!(
+            parse_kmsg_line(bare_pgraph).map(|e| e.kind),
+            Some(FaultKind::SmFault { xid: 48 })
         );
     }
 }
