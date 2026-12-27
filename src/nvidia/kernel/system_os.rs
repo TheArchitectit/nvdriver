@@ -142,3 +142,101 @@ impl Drop for SystemOs {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use crate::gp100_signed_gr::tests::Restore;
+
+    unsafe extern "C" {
+        fn fixture_event_process(value: bool);
+        fn fixture_fault_cpu_fail_alloc(fail: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+    }
+
+    #[test]
+    fn construct_rejects_non_process_context_and_oom() {
+        let _restore = Restore(|| {
+            // SAFETY: Restores default host fixture state even if an assertion panics.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+            }
+        });
+        let logical = NonZeroU64::new(0x0010_0000).unwrap();
+
+        // Non-process context -> -11 (EAGAIN), no allocation.
+        // SAFETY: Simulates non-process context in the host fixture.
+        unsafe { fixture_event_process(false) };
+        assert_eq!(SystemOs::construct(logical).err(), Some(-11));
+        // SAFETY: Reads live host CPU allocation counter.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+        // SAFETY: Restores process context.
+        unsafe { fixture_event_process(true) };
+
+        // Allocator OOM -> -12 (ENOMEM), no allocation.
+        // SAFETY: Injects allocation failure in the host fixture.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        assert_eq!(SystemOs::construct(logical).err(), Some(-12));
+        // SAFETY: Reads live host CPU allocation counter.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+    }
+
+    #[test]
+    fn reference_try_clone_and_close_enforce_refcount_context_and_retry_semantics() {
+        let _restore = Restore(|| {
+            // SAFETY: Restores default host fixture state even if an assertion panics.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+            }
+        });
+        let logical = NonZeroU64::new(0x0020_1000).unwrap();
+        let mut os = SystemOs::construct(logical).expect("construct SystemOs");
+        // SAFETY: Reads live host CPU allocation counter.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+
+        let r1 = os.reference().expect("first OsReference");
+        assert_eq!(r1.logical_base(), logical);
+        let expected_state = State::construct_linux();
+        assert_eq!(r1.is_sim_mods(), expected_state.is_sim_mods());
+        assert_eq!(r1.properties(), *expected_state.properties());
+        assert_eq!(r1.state().properties(), expected_state.properties());
+
+        let r2 = r1.try_clone().expect("clone OsReference");
+        assert_eq!(r2.logical_base(), logical);
+
+        // Active references block close() with -16 (EBUSY).
+        assert_eq!(os.close(), Err(-16));
+        drop(r1);
+        assert_eq!(os.close(), Err(-16));
+        drop(r2);
+
+        // Non-process context blocks close() with -11 without freeing storage.
+        // SAFETY: Simulates non-process context in the host fixture.
+        unsafe { fixture_event_process(false) };
+        assert_eq!(os.close(), Err(-11));
+        // SAFETY: Confirms allocation is retained.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        // SAFETY: Restores process context.
+        unsafe { fixture_event_process(true) };
+
+        // Failed free retains storage and permits a clean retry.
+        // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert!(os.close().is_err());
+        // SAFETY: Confirms allocation is retained until retry succeeds.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        assert_eq!(os.close(), Ok(()));
+        // SAFETY: Confirms zero leaked allocations.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+
+        // Idempotent close and post-close reference rejection (-19).
+        assert_eq!(os.close(), Ok(()));
+        assert_eq!(os.reference().err(), Some(-19));
+    }
+}
