@@ -21,6 +21,7 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -675,23 +676,36 @@ def _resolve_cargo() -> str:
     return "cargo"
 
 
-def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
-    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
-        if proc.poll() is not None:
-            break
+def _wait_leader_unreaped(pid: int, grace: float) -> None:
+    deadline = time.monotonic() + grace
+    while True:
         try:
-            os.killpg(proc.pid, sig)
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if res is not None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.02, remaining))
+
+
+def _terminate_process_group(proc: subprocess.Popen[str], grace: float = 2.0) -> None:
+    if proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
-            break
+            pass
+        _wait_leader_unreaped(proc.pid, grace)
         try:
-            proc.wait(timeout=grace)
-            break
-        except subprocess.TimeoutExpired:
-            continue
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     for stream in (proc.stdout, proc.stderr):
         if stream is not None:
             stream.close()
-    if proc.poll() is None:
+    if proc.returncode is None:
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
