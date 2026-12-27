@@ -21,6 +21,13 @@ MOCK_HEADERS: dict[str, str] = {
         #define MOCK_MODESET_STATE_H
 
         #include <assert.h>
+        #ifdef static_assert
+        #undef static_assert
+        #endif
+        #define __NV_MOCK_SA_1(expr) _Static_assert(expr, #expr)
+        #define __NV_MOCK_SA_2(expr, msg) _Static_assert(expr, msg)
+        #define __NV_MOCK_SA_PICK(_1, _2, name, ...) name
+        #define static_assert(...) __NV_MOCK_SA_PICK(__VA_ARGS__, __NV_MOCK_SA_2, __NV_MOCK_SA_1)(__VA_ARGS__)
         #include <asm-generic/errno.h>
         #include <asm-generic/ioctl.h>
         #include <inttypes.h>
