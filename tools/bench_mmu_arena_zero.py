@@ -36,7 +36,7 @@ def _run_cargo_build(cmd, cwd):
  proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, start_new_session=True)
  try:
   proc.communicate(timeout=CARGO_BUILD_TIMEOUT)
- except subprocess.TimeoutExpired:
+ except BaseException:
   try:
    os.killpg(proc.pid, signal.SIGTERM)
   except ProcessLookupError:
@@ -44,10 +44,12 @@ def _run_cargo_build(cmd, cwd):
   try:
    proc.communicate(timeout=5)
   except subprocess.TimeoutExpired:
-   try:
-    os.killpg(proc.pid, signal.SIGKILL)
-   except ProcessLookupError:
-    pass
+   pass
+  try:
+   os.killpg(proc.pid, signal.SIGKILL)
+  except ProcessLookupError:
+   pass
+  if proc.poll() is None:
    proc.communicate()
   raise
  if proc.returncode != 0:
@@ -58,8 +60,8 @@ def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  with tempfile.TemporaryDirectory(prefix='nvdriver-mmu-bench-') as tmp:
   d=Path(tmp);old=d/'baseline';bins={}
-  subprocess.run(['git','worktree','add','--detach',str(old),base],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
   try:
+   subprocess.run(['git','worktree','add','--detach',str(old),base],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
    for name,src in [('baseline',old),('candidate',ROOT)]:
     target=d/f'target-{name}'
     example=src/'src/nvidia/examples/bench_mmu_arena_zero.rs';example.parent.mkdir(exist_ok=True)
@@ -82,6 +84,8 @@ def main():
     for name in bins:
      xs=[v for pair in pairs for v in pair[name]];times=sorted(v[0] for v in xs);counts={tuple(v[1:]) for v in xs};writes,byte_count,tables=validated_counts(counts);summary[name]={'median_ns':statistics.median(times),'p99_batch_mean_ns':times[(99*len(times)+99)//100-1],'writes':writes,'bytes':byte_count,'tables':tables}
     b,c=(summary[k] for k in ('baseline','candidate'));validate_reduction(b,c);cases.append({'leaf_ranges':n,'pairs':pairs,'summary':summary})
-  finally:subprocess.run(['git','worktree','remove','--force',str(old)],cwd=ROOT,check=True,timeout=GIT_TIMEOUT)
+  finally:
+   subprocess.run(['git','worktree','remove','--force',str(old)],cwd=ROOT,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
+   subprocess.run(['git','worktree','prune'],cwd=ROOT,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
  print(json.dumps({'base':base,'candidate_head':head,'base_source_sha256':sha(subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT)),'candidate_source_sha256':sha((ROOT/SRC).read_bytes()),'harness_sha256':sha(HARNESS.read_bytes()),'script_sha256':sha(Path(__file__).read_bytes()),'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True,timeout=TOOL_TIMEOUT),'method':'alternating paired actual arena implementation, mock dirty-page backend, full bytes/write counts and sparse mapping validated, p99 batch means, no physical DMA measurements','cases':cases},indent=2))
 if __name__=='__main__':main()
