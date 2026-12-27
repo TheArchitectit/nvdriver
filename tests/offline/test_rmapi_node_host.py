@@ -1136,6 +1136,7 @@ MOCK_HEADERS: dict[str, str] = {
         int mock_pending_work_count(void);
         void mock_flush_pending_works(void);
         bool mock_render_proc(const char *name, struct seq_file *seq);
+        int mock_active_alloc_count(void);
 
         /* Kernel mock function declarations */
         void mutex_lock(struct mutex *m);
@@ -1578,6 +1579,15 @@ MOCK_SUPPORT_C = textwrap.dedent(
             assert(!g_alloc_slots[i].used);
             assert(!g_dma_slots[i].used);
         }
+    }
+
+    int mock_active_alloc_count(void)
+    {
+        int n = 0;
+        for (int i = 0; i < 16; i++)
+            if (g_alloc_slots[i].used)
+                n++;
+        return n;
     }
 
     /* ---- Locks ---- */
@@ -2405,9 +2415,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     static bool mock_alloc_slot_put(int i, void **op, u64 *oc) {
         assert(g_alloc_slots[i].refs > 0);
+        if (op) *op = g_alloc_slots[i].ptr;
         g_alloc_slots[i].refs--;
         if (g_alloc_slots[i].refs == 0) {
-            if (op) *op = g_alloc_slots[i].ptr;
             if (oc) *oc = g_alloc_slots[i].charge;
             g_alloc_slots[i].used = false;
             return true;
@@ -2878,7 +2888,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(strstr(seq.buf, "Idle P-State Transitions:   5\n") != NULL);
         assert(strstr(seq.buf, "Idle P-State Total Seconds: 12\n") != NULL);
         assert(strstr(seq.buf, "Power Limit Override:       220.000 W (220000 mW)\n") != NULL);
-        assert(strstr(seq.buf, "150000 mW") != NULL);
+        assert(strstr(seq.buf, "Laptop TGP Override:        Applied (150000 mW, target 150000 mW)\n") != NULL);
 
         assert(nv_rs_rmapi_gpu_dma_bits(gpu_id) == 47);
         nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 52);
@@ -3064,7 +3074,7 @@ TEST_HARNESS_C = textwrap.dedent(
         /* PCI DMA retire / unmap against real registered sysmem DMA mappings & UVM hooks */
         u64 alloc_tok = 0, dma_addr = 0;
         assert(nv_rs_rmapi_os_alloc_pages(1, PAGE_SIZE, false, 0, &alloc_tok) == 0);
-        assert(alloc_tok != 0);
+        assert(alloc_tok != 0 && M.total_page_allocs == 1 && mock_active_alloc_count() == 1);
         assert(nv_rs_rmapi_os_page_dma(gpu_id, alloc_tok, 0, &dma_addr) == 0);
         assert(dma_addr != 0 && M.dma_map_page_calls == 1 && M.dma_unmap_page_calls == 0);
 
@@ -3081,6 +3091,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.uvm_unmap_gpu_dev_calls == 1 && M.last_uvm_unmap_dev == &gdev);
 
         nv_rs_rmapi_os_free_pages(alloc_tok);
+        assert(M.total_page_allocs == 0 && mock_active_alloc_count() == 0);
 
         nv_rs_rmapi_node_gpu_remove_by_bdf(0, 0x18, 0);
         nv_rs_rmapi_node_exit();
