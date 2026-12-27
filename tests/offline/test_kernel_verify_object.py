@@ -271,12 +271,27 @@ class VerifyObjectTests(unittest.TestCase):
                     _run_verify([sys.executable, "-c", leader_code], timeout=10)
             self.assertEqual(received_timeouts, [10])
             desc_pid = int(desc_pid_file.read_text(encoding="utf-8").strip())
+
+            def _is_running(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                try:
+                    stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                except (FileNotFoundError, ProcessLookupError):
+                    return False
+                rparen = stat.rfind(")")
+                if rparen != -1:
+                    fields = stat[rparen + 2 :].split()
+                    if fields and fields[0] in ("Z", "X", "x"):
+                        return False
+                return True
+
             deadline = time.monotonic() + 3.0
             alive = True
             while time.monotonic() < deadline:
-                try:
-                    os.kill(desc_pid, 0)
-                except ProcessLookupError:
+                if not _is_running(desc_pid):
                     alive = False
                     break
                 time.sleep(0.02)
