@@ -905,6 +905,8 @@ mod tests {
         // SAFETY: Exercises failed remove retaining mapping/DMA/mapper for retry.
         assert_eq!(unsafe { bufs.close() }, Err(Error::Mapping(NvStatus(0x55))));
         assert!(!state.borrow().closed);
+        // SAFETY: Confirms failed BAR2 removal retained both DMA allocations before retry.
+        assert_eq!(unsafe { fixture_live_dma() }, 2);
         state.borrow_mut().fail_remove = false;
         // SAFETY: Retries close after clearing injected removal error.
         assert_eq!(unsafe { bufs.close() }, Ok(()));
