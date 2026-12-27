@@ -68,6 +68,5 @@ def main():
     b,c=(summary[k] for k in ('baseline','candidate'));validate_reduction(b,c);cases.append({'leaf_ranges':n,'pairs':pairs,'summary':summary})
   finally:
    subprocess.run(['git','worktree','remove','--force',str(old)],cwd=ROOT,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
-   subprocess.run(['git','worktree','prune'],cwd=ROOT,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
  print(json.dumps({'base':base,'candidate_head':head,'base_source_sha256':sha(subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT)),'candidate_source_sha256':sha((ROOT/SRC).read_bytes()),'harness_sha256':sha(HARNESS.read_bytes()),'script_sha256':sha(Path(__file__).read_bytes()),'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True,timeout=TOOL_TIMEOUT),'method':'alternating paired actual arena implementation, mock dirty-page backend, full bytes/write counts and sparse mapping validated, p99 batch means, no physical DMA measurements','cases':cases},indent=2))
 if __name__=='__main__':main()
