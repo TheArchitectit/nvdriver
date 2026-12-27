@@ -70,29 +70,43 @@ def _wait_leader_unreaped(pid, timeout):
         time.sleep(min(0.02, remaining))
 
 
-def _collect_stdout_unreaped(proc, argv, timeout):
+def _collect_streams_unreaped(proc, argv, timeout):
     deadline = time.monotonic() + timeout
-    chunks = []
+    chunks = {'stdout': [], 'stderr': []}
     with selectors.DefaultSelector() as sel:
         if proc.stdout is not None:
-            sel.register(proc.stdout, selectors.EVENT_READ)
+            sel.register(proc.stdout, selectors.EVENT_READ, 'stdout')
+        if proc.stderr is not None:
+            sel.register(proc.stderr, selectors.EVENT_READ, 'stderr')
         while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise subprocess.TimeoutExpired(argv, timeout, output=b''.join(chunks))
+                raise subprocess.TimeoutExpired(
+                    argv, timeout, output=b''.join(chunks['stdout']), stderr=b''.join(chunks['stderr'])
+                )
             events = sel.select(timeout=remaining)
             if not events:
-                raise subprocess.TimeoutExpired(argv, timeout, output=b''.join(chunks))
+                raise subprocess.TimeoutExpired(
+                    argv, timeout, output=b''.join(chunks['stdout']), stderr=b''.join(chunks['stderr'])
+                )
             for key, _ in events:
                 data = os.read(key.fd, 65536)
                 if not data:
                     sel.unregister(key.fileobj)
                 else:
-                    chunks.append(data)
+                    chunks[key.data].append(data)
     remaining = max(0.0, deadline - time.monotonic())
     if not _wait_leader_unreaped(proc.pid, remaining):
-        raise subprocess.TimeoutExpired(argv, timeout, output=b''.join(chunks))
-    return b''.join(chunks).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        raise subprocess.TimeoutExpired(
+            argv, timeout, output=b''.join(chunks['stdout']), stderr=b''.join(chunks['stderr'])
+        )
+    stdout = b''.join(chunks['stdout']).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+    stderr = (
+        b''.join(chunks['stderr']).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        if proc.stderr is not None
+        else None
+    )
+    return stdout, stderr
 
 
 def run(argv, timeout=SUBPROCESS_TIMEOUT, **kwargs):
@@ -103,7 +117,7 @@ def run(argv, timeout=SUBPROCESS_TIMEOUT, **kwargs):
         **kwargs,
     )
     try:
-        stdout = _collect_stdout_unreaped(proc, argv, timeout)
+        stdout, stderr = _collect_streams_unreaped(proc, argv, timeout)
     except BaseException:
         try:
             try:
@@ -116,18 +130,20 @@ def run(argv, timeout=SUBPROCESS_TIMEOUT, **kwargs):
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            if proc.stdout is not None:
-                proc.stdout.close()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
         raise
-    if proc.stdout is not None:
-        proc.stdout.close()
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
     proc.wait()
     if proc.returncode != 0:
-        raise subprocess.CalledProcessError(proc.returncode, argv, output=stdout)
+        raise subprocess.CalledProcessError(proc.returncode, argv, output=stdout, stderr=stderr)
     return stdout.strip()
 
 
