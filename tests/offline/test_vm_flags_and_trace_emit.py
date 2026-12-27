@@ -94,15 +94,10 @@ static inline void mock_pr_warn(const char *fmt, ...)
 #endif
 """
 
-VM_FLAGS_HARNESS = r"""
+CHECK_MACRO_H = r"""
+#ifndef TEST_CHECK_H
+#define TEST_CHECK_H
 #include <stdio.h>
-#include "nv_rs_vm_flags.h"
-
-int mock_set_word_calls;
-int mock_clear_word_calls;
-int mock_vm_flags_set_calls;
-int mock_vm_flags_clear_calls;
-
 #define CHECK(cond)                                                          \
     do {                                                                     \
         if (!(cond)) {                                                       \
@@ -110,6 +105,17 @@ int mock_vm_flags_clear_calls;
             return 1;                                                        \
         }                                                                    \
     } while (0)
+#endif
+"""
+
+VM_FLAGS_HARNESS = r"""
+#include "test_check.h"
+#include "nv_rs_vm_flags.h"
+
+int mock_set_word_calls;
+int mock_clear_word_calls;
+int mock_vm_flags_set_calls;
+int mock_vm_flags_clear_calls;
 
 int main(void)
 {
@@ -159,8 +165,8 @@ int main(void)
 TRACE_EMIT_KERNEL_HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
+#include "test_check.h"
 #include "nv_rs_trace_emit.h"
 
 char mock_warn_buf[512];
@@ -180,14 +186,6 @@ void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budge
     last_value = value;
     last_budget_ms = budget_ms;
 }
-
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            return 1;                                                        \
-        }                                                                    \
-    } while (0)
 
 static int side_effect_count;
 static int counted_rc(int v)
@@ -231,11 +229,15 @@ static int exercise_macros(void)
 
     /* NV_RS_CHECK with nonzero evaluates expr once, warns and traces. */
     side_effect_count = 0;
+    last_module[0] = '\0';
+    last_func[0] = '\0';
     long st1 = NV_RS_CHECK("nvidia_rs", counted_rc(-22));
     CHECK(st1 == -22);
     CHECK(side_effect_count == 1);
     CHECK(mock_warn_calls == 1);
     CHECK(trace_fail_calls == 1);
+    CHECK(strcmp(last_module, "nvidia_rs") == 0);
+    CHECK(strcmp(last_func, "exercise_macros") == 0);
     CHECK(last_value == -22);
     CHECK(last_budget_ms == 0);
     CHECK(strstr(mock_warn_buf, "counted_rc(-22) = -22") != NULL);
@@ -252,11 +254,15 @@ static int exercise_macros(void)
 
     /* NV_RS_WAIT_TIMEOUT when expired evaluates once, warns with budget_ms, traces -110. */
     side_effect_count = 0;
+    last_module[0] = '\0';
+    last_func[0] = '\0';
     bool exp1 = NV_RS_WAIT_TIMEOUT("nvidia_rs", counted_bool(true), 2500, "PMU boot %s", "ack");
     CHECK(exp1);
     CHECK(side_effect_count == 1);
     CHECK(mock_warn_calls == 1);
     CHECK(trace_fail_calls == 1);
+    CHECK(strcmp(last_module, "nvidia_rs") == 0);
+    CHECK(strcmp(last_func, "exercise_macros") == 0);
     CHECK(last_value == -110);
     CHECK(last_budget_ms == 2500);
     CHECK(strstr(mock_warn_buf, "no PMU boot ack within 2500 ms") != NULL);
@@ -272,8 +278,8 @@ int main(void)
 TRACE_EMIT_HOST_HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
+#include "test_check.h"
 
 typedef uint32_t u32;
 typedef int64_t s64;
@@ -284,14 +290,6 @@ static int host_warn_calls;
     do { host_warn_calls++; snprintf(host_warn_buf, sizeof(host_warn_buf), __VA_ARGS__); } while (0)
 
 #include "nv_rs_trace_emit.h"
-
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            return 1;                                                        \
-        }                                                                    \
-    } while (0)
 
 static int host_eval_count;
 static int host_eval_ret(int v) { host_eval_count++; return v; }
@@ -339,14 +337,40 @@ class VmFlagsAndTraceEmitHostTests(unittest.TestCase):
     def _write_mock_linux_headers(self, inc_dir: Path) -> None:
         linux_dir = inc_dir / "linux"
         linux_dir.mkdir(parents=True, exist_ok=True)
+        (inc_dir / "test_check.h").write_text(CHECK_MACRO_H, encoding="utf-8")
         (linux_dir / "version.h").write_text(MOCK_LINUX_VERSION_H, encoding="utf-8")
         (linux_dir / "mm.h").write_text(MOCK_LINUX_MM_H, encoding="utf-8")
         (linux_dir / "types.h").write_text(MOCK_LINUX_TYPES_H, encoding="utf-8")
         (linux_dir / "printk.h").write_text(MOCK_LINUX_PRINTK_H, encoding="utf-8")
 
+    def _compile(self, source: str, includes: tuple[Path, ...], defines: list[str], output: Path) -> None:
+        subprocess.run(
+            [
+                *cc_cmd(),
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *(f"-I{inc}" for inc in includes),
+                *defines,
+                "-x",
+                "c",
+                "-",
+                "-o",
+                str(output),
+            ],
+            input=source,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+
     def test_nv_rs_vm_flags_all_kernel_compat_branches(self) -> None:
         cases = (
-            ("vma_flags_set_word_6_19", ["-DNV_RS_HAVE_VMA_FLAGS_SET_WORD=1", "-DEXPECT_MODE=1"]),
+            (
+                "vma_flags_set_word_6_19",
+                ["-DLINUX_VERSION_CODE=398080", "-DNV_RS_HAVE_VMA_FLAGS_SET_WORD=1", "-DEXPECT_MODE=1"],
+            ),
             (
                 "vm_flags_set_backport_6_1",
                 ["-DLINUX_VERSION_CODE=393472", "-DNV_RS_HAVE_VM_FLAGS_SET=1", "-DEXPECT_MODE=2"],
@@ -361,27 +385,7 @@ class VmFlagsAndTraceEmitHostTests(unittest.TestCase):
             for label, defines in cases:
                 with self.subTest(case=label):
                     exe = tmp_path / label
-                    subprocess.run(
-                        [
-                            *cc_cmd(),
-                            "-std=gnu11",
-                            "-Wall",
-                            "-Wextra",
-                            "-Werror",
-                            f"-I{mock_inc}",
-                            f"-I{NVIDIA_INC}",
-                            *defines,
-                            "-x",
-                            "c",
-                            "-",
-                            "-o",
-                            str(exe),
-                        ],
-                        input=VM_FLAGS_HARNESS,
-                        text=True,
-                        check=True,
-                        timeout=60,
-                    )
+                    self._compile(VM_FLAGS_HARNESS, (mock_inc, NVIDIA_INC), defines, exe)
                     run_probe(exe, f"nv_rs_vm_flags:{label}", cwd=tmp_path)
 
     def test_nv_rs_trace_emit_kernel_and_host_macros(self) -> None:
@@ -391,49 +395,11 @@ class VmFlagsAndTraceEmitHostTests(unittest.TestCase):
             self._write_mock_linux_headers(mock_inc)
 
             kernel_exe = tmp_path / "trace_emit_kernel"
-            subprocess.run(
-                [
-                    *cc_cmd(),
-                    "-std=gnu11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-D__KERNEL__",
-                    f"-I{mock_inc}",
-                    f"-I{COMMON_INC}",
-                    "-x",
-                    "c",
-                    "-",
-                    "-o",
-                    str(kernel_exe),
-                ],
-                input=TRACE_EMIT_KERNEL_HARNESS,
-                text=True,
-                check=True,
-                timeout=60,
-            )
+            self._compile(TRACE_EMIT_KERNEL_HARNESS, (mock_inc, COMMON_INC), ["-D__KERNEL__"], kernel_exe)
             run_probe(kernel_exe, "nv_rs_trace_emit:kernel", cwd=tmp_path)
 
             host_exe = tmp_path / "trace_emit_host"
-            subprocess.run(
-                [
-                    *cc_cmd(),
-                    "-std=gnu11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    f"-I{COMMON_INC}",
-                    "-x",
-                    "c",
-                    "-",
-                    "-o",
-                    str(host_exe),
-                ],
-                input=TRACE_EMIT_HOST_HARNESS,
-                text=True,
-                check=True,
-                timeout=60,
-            )
+            self._compile(TRACE_EMIT_HOST_HARNESS, (mock_inc, COMMON_INC), [], host_exe)
             run_probe(host_exe, "nv_rs_trace_emit:host", cwd=tmp_path)
 
 
