@@ -113,8 +113,8 @@ mod tests {
     use super::*;
     use crate::gp100_signed_gr::tests::{log_lines, Restore};
     use crate::gpu::{
-        nv_rs_gpu_mark_removed, nv_rs_gpu_prepare_owned, nv_rs_gpu_set_probe_identity, GpuLease,
-        KernelGpu, ProbeInfo,
+        nv_rs_gpu_mark_removed, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver,
+        nv_rs_gpu_set_probe_identity, GpuLease, KernelGpu, ProbeInfo,
     };
     use core::mem::MaybeUninit;
     use std::boxed::Box;
@@ -132,6 +132,8 @@ mod tests {
     }
 
     unsafe extern "C" fn noop_owner(_owner: *mut c_void) {}
+
+    const EXPECTED_REFUSAL_LOG: &str = "Tesla P100 cold start refused before anything was started (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md): -19\n";
 
     struct MockGpu {
         pci: *mut c_void,
@@ -200,8 +202,15 @@ mod tests {
     impl Drop for MockGpu {
         fn drop(&mut self) {
             self.mark_removed();
-            // SAFETY: `pci` was created by `fixture_pci_create` and removed above.
-            let _ = unsafe { fixture_pci_close(self.pci) };
+            // SAFETY: Releases the single driver reference acquired by `nv_rs_gpu_prepare_owned`
+            // after marking removal and before closing the mock PCI fixture.
+            let close_rc = unsafe {
+                nv_rs_gpu_release_driver(self.storage.as_mut_ptr());
+                fixture_pci_close(self.pci)
+            };
+            if !std::thread::panicking() {
+                assert_eq!(close_rc, 0, "fixture_pci_close failed: {close_rc}");
+            }
         }
     }
 
@@ -259,12 +268,7 @@ mod tests {
         assert_eq!(post_if_cold(&mut guard), Err(REFUSED));
         // SAFETY: Reads the mock MMIO write counter.
         assert_eq!(unsafe { fixture_mmio_writes() }, 0);
-        let log = log_lines();
-        assert!(
-            log.contains("Tesla P100 cold start refused before anything was started")
-                && log.contains("-19"),
-            "unexpected refusal log: {log:?}"
-        );
+        assert_eq!(log_lines(), EXPECTED_REFUSAL_LOG);
 
         // 2. Mixed GP100 state (POST set, CSTATUS zero) is refused and logged without writes.
         // SAFETY: Configures GP100 BOOT0 with mixed POST_DONE=1 and CSTATUS=0.
@@ -276,7 +280,7 @@ mod tests {
         assert_eq!(post_if_cold(&mut guard), Err(REFUSED));
         // SAFETY: Reads the mock MMIO write counter.
         assert_eq!(unsafe { fixture_mmio_writes() }, 0);
-        assert!(log_lines().contains("Tesla P100 cold start refused before anything was started"));
+        assert_eq!(log_lines(), EXPECTED_REFUSAL_LOG);
         drop(guard);
         drop(lease);
 
