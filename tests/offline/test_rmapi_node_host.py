@@ -1117,6 +1117,10 @@ MOCK_HEADERS: dict[str, str] = {
             int vmf_insert_pfn_calls;
             unsigned long last_vmf_pfn;
             int unmap_mapping_range_calls;
+            struct address_space *last_unmap_mapping;
+            loff_t last_unmap_begin;
+            loff_t last_unmap_len;
+            int last_unmap_even_cows;
             bool mock_io_map_valid;
             u64 mock_io_map_owner;
             u64 mock_io_map_phys;
@@ -1586,6 +1590,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.active_misc_devs == 0);
         assert(M.active_shrinkers == 0);
         assert(M.pci_power_holds == 0);
+        assert(!M.mock_io_map_valid);
         assert(M.live_allocs == 0);
         assert(M.current_mm.mm_count == 0);
         assert(M.current_mm.mmap_read_locks == 0);
@@ -2186,8 +2191,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)vma; (void)addr; (void)page; return 0;
     }
     void unmap_mapping_range(struct address_space *m, loff_t h, loff_t l, int e) {
-        (void)m; (void)h; (void)l; (void)e;
         M.unmap_mapping_range_calls++;
+        M.last_unmap_mapping = m;
+        M.last_unmap_begin = h;
+        M.last_unmap_len = l;
+        M.last_unmap_even_cows = e;
     }
     void zap_vma_ptes(struct vm_area_struct *vma, unsigned long addr, unsigned long size) { (void)vma; (void)addr; (void)size; }
     void vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags) { vma->vm_flags |= flags; }
@@ -2262,11 +2270,23 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.pci_power_holds--;
     }
     int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *pci, struct nv_rs_pci_pm_hold *hold) {
-        if (hold) { hold->pci = pci; hold->active = true; }
+        if (!hold)
+            return -EINVAL;
+        if (!hold->active) {
+            int rc = nv_rs_pci_power_get(pci);
+            if (rc != 0)
+                return rc;
+            hold->pci = pci;
+            hold->active = true;
+        }
         return 0;
     }
     void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold) {
-        if (hold) { hold->pci = NULL; hold->active = false; }
+        if (hold && hold->active) {
+            nv_rs_pci_power_put_autosuspend(hold->pci);
+            hold->pci = NULL;
+            hold->active = false;
+        }
     }
     int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits) {
         (void)pci;
@@ -2798,12 +2818,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
         bool is_io;
     };
     bool nv_rs_file_map_get(u64 o, void *out) {
-        if (!M.mock_io_map_valid || o == 0 || (M.mock_io_map_owner != 0 && o != M.mock_io_map_owner))
+        if (!M.mock_io_map_valid || o == 0 || M.mock_io_map_owner == 0 || o != M.mock_io_map_owner)
             return false;
         if (out) {
             struct mock_file_map_record *rec = (struct mock_file_map_record *)out;
             memset(rec, 0, sizeof(*rec));
-            rec->owner = o;
+            rec->owner = M.mock_io_map_owner;
             rec->io_phys = M.mock_io_map_phys;
             rec->io_bytes = M.mock_io_map_bytes;
             rec->is_io = true;
@@ -2853,6 +2873,7 @@ TEST_HARNESS_C = textwrap.dedent(
     extern u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
     extern void nv_rs_rmapi_os_free_pages(u64 token);
     extern u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
+    extern bool nv_rs_file_map_get(u64 owner, void *out);
 
     struct reader_ctx {
         int reads;
@@ -3151,12 +3172,41 @@ TEST_HARNESS_C = textwrap.dedent(
             .private_data = gpu_misc,
             .refs = 1,
         };
+        assert(M.pci_power_holds == 0);
         assert(gpu_misc->fops->open(&gpu_ino, &gpu_file) == 0);
+        assert(M.pci_power_holds == 1);
+        u64 gpu_owner = (u64)(uintptr_t)gpu_file.private_data;
+        assert(gpu_owner != 0 && gpu_owner != (u64)(uintptr_t)gpu_misc);
 
         M.mock_io_map_valid = true;
-        M.mock_io_map_owner = 0;
+        M.mock_io_map_owner = gpu_owner;
         M.mock_io_map_phys = 0xd0001000ULL;
         M.mock_io_map_bytes = PAGE_SIZE;
+
+        /* A second GPU file has a distinct owner and must not see gpu_file's mapping */
+        struct address_space gpu_mapping2 = { 0 };
+        struct file gpu_file2 = {
+            .f_inode = &gpu_ino,
+            .f_op = gpu_misc->fops,
+            .f_mapping = &gpu_mapping2,
+            .private_data = gpu_misc,
+            .refs = 1,
+        };
+        assert(gpu_misc->fops->open(&gpu_ino, &gpu_file2) == 0);
+        assert(M.pci_power_holds == 2);
+        u64 gpu_owner2 = (u64)(uintptr_t)gpu_file2.private_data;
+        assert(gpu_owner2 != 0 && gpu_owner2 != gpu_owner);
+        assert(!nv_rs_file_map_get(gpu_owner2, NULL));
+        struct vm_area_struct vma2;
+        memset(&vma2, 0, sizeof(vma2));
+        vma2.vm_start = 0x70010000UL;
+        vma2.vm_end = 0x70010000UL + PAGE_SIZE;
+        vma2.vm_flags = VM_SHARED;
+        vma2.vm_file = &gpu_file2;
+        assert(gpu_misc->fops->mmap(&gpu_file2, &vma2) != 0);
+        assert(gpu_misc->fops->release(&gpu_ino, &gpu_file2) == 0);
+        assert(M.pci_power_holds == 1);
+        assert(M.mock_io_map_valid);
 
         struct vm_area_struct vma;
         memset(&vma, 0, sizeof(vma));
@@ -3182,6 +3232,10 @@ TEST_HARNESS_C = textwrap.dedent(
         int unmaps_before = M.unmap_mapping_range_calls;
         nv_rs_rmapi_pause_user_mappings(gpu_id, true);
         assert(M.unmap_mapping_range_calls == unmaps_before + 1);
+        assert(M.last_unmap_mapping == &gpu_mapping);
+        assert(M.last_unmap_begin == (loff_t)(vma.vm_pgoff << PAGE_SHIFT));
+        assert(M.last_unmap_len == (loff_t)PAGE_SIZE);
+        assert(M.last_unmap_even_cows == 1);
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
         assert(M.vmf_insert_pfn_calls == 1);
 
@@ -3204,7 +3258,8 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.dmabuf_drop_pins_calls == 1 && M.last_dmabuf_drop_pdev == &gpdev);
 
         assert(gpu_misc->fops->release(&gpu_ino, &gpu_file) == 0);
-        M.mock_io_map_valid = false;
+        assert(M.pci_power_holds == 0);
+        assert(!M.mock_io_map_valid);
 
         /* PCI DMA retire / unmap against real registered sysmem DMA mappings & UVM hooks */
         u64 alloc_tok = 0, dma_addr = 0;
