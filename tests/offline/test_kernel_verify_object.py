@@ -315,6 +315,7 @@ class VerifyObjectTests(unittest.TestCase):
                 return real_collect(proc, 0.05)
 
             desc_pid: int | None = None
+            desc_confirmed_gone = False
             try:
                 with mock.patch(f"{__name__}._collect_unreaped", side_effect=wait_ready_then_timeout):
                     with self.assertRaises(subprocess.TimeoutExpired):
@@ -343,24 +344,26 @@ class VerifyObjectTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     if not _is_running(desc_pid):
                         alive = False
+                        desc_confirmed_gone = True
                         break
                     time.sleep(0.02)
                 self.assertFalse(alive, "descendant ignoring SIGTERM must be killed by SIGKILL")
             finally:
-                if desc_pid is None and desc_pid_file.exists():
-                    text = desc_pid_file.read_text(encoding="utf-8").strip()
-                    if text.isdigit():
-                        desc_pid = int(text)
-                if desc_pid is not None:
-                    try:
-                        os.kill(desc_pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                for pgid in spawned_pgids:
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                if not desc_confirmed_gone:
+                    if desc_pid is None and desc_pid_file.exists():
+                        text = desc_pid_file.read_text(encoding="utf-8").strip()
+                        if text.isdigit():
+                            desc_pid = int(text)
+                    if desc_pid is not None:
+                        try:
+                            os.kill(desc_pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    for pgid in spawned_pgids:
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
     def test_live_built_artifacts_if_present(self) -> None:
         if not (MOD.DEFAULT_OBJ.is_file() and MOD.DEFAULT_MODULE.is_file()):
