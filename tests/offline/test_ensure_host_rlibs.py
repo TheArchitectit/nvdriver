@@ -9,20 +9,81 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 120
+TERM_GRACE = 5
+
+
+def _wait_leader_without_reap(pid: int, timeout: float) -> None:
+    """Wait up to `timeout` seconds for `pid` to exit without reaping it (keeps PGID ownership)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return
+        except ChildProcessError:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.02, remaining))
+
+
+def _stop_group(proc: subprocess.Popen[str]) -> None:
+    """Send TERM then KILL to the isolated process group before reaping the leader."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    else:
+        _wait_leader_without_reap(proc.pid, TERM_GRACE)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=TERM_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _run(
-    cmd: list[str], *, check: bool = False, **kwargs: object
+    cmd: list[str],
+    *,
+    check: bool = False,
+    capture_output: bool = False,
+    timeout: float = SUBPROCESS_TIMEOUT,
+    **kwargs: object,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+    if capture_output:
+        if "stdout" in kwargs or "stderr" in kwargs:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+    proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        _stop_group(proc)
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+    result = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    if check:
+        result.check_returncode()
+    return result
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -848,6 +909,37 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 ["bash", "-n", str(ROOT / rel)], capture_output=True, text=True
             )
             self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_run_timeout_terminates_descendant_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _run(
+                    [
+                        "sh",
+                        "-c",
+                        f"(trap '' TERM; exec sleep 60) & echo $! > '{pid_file}'; wait",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=1,
+                )
+            child = int(pid_file.read_text(encoding="utf-8").strip())
+            for _ in range(100):
+                try:
+                    state = (
+                        Path(f"/proc/{child}/stat")
+                        .read_text(encoding="utf-8")
+                        .rsplit(")", 1)[1]
+                        .split()[0]
+                    )
+                    if state == "Z":
+                        return
+                except (FileNotFoundError, ProcessLookupError):
+                    return
+                time.sleep(0.05)
+            self.fail(f"descendant pid {child} survived _run timeout")
 
 
 if __name__ == "__main__":
