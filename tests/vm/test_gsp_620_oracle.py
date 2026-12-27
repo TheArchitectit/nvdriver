@@ -278,30 +278,27 @@ class GspOracleTests(unittest.TestCase):
         fake_gcc.chmod(0o755)
 
         real_popen = subprocess.Popen
+        real_collect = oracle._collect_unreaped
         received_timeouts = []
 
-        def wait_worker_then_timeout(cmd, **kwargs):
+        def rewrite_gcc(cmd, **kwargs):
             cmd = [str(fake_gcc), *cmd[1:]] if cmd and cmd[0] == "gcc" else cmd
-            proc = real_popen(cmd, **kwargs)
-            orig_comm = proc.communicate
+            return real_popen(cmd, **kwargs)
 
-            def bounded_comm(input=None, timeout=None):
-                received_timeouts.append(timeout)
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    if worker_pid_file.exists() and worker_pid_file.read_text(encoding="utf-8").strip():
-                        break
-                    time.sleep(0.02)
-                proc.communicate = orig_comm
-                return orig_comm(input=input, timeout=0.05)
-
-            proc.communicate = bounded_comm
-            return proc
+        def wait_worker_then_timeout(proc, cmd, timeout):
+            received_timeouts.append(timeout)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if worker_pid_file.exists() and worker_pid_file.read_text(encoding="utf-8").strip():
+                    break
+                time.sleep(0.02)
+            return real_collect(proc, cmd, 0.05)
 
         output = io.StringIO()
         with (
             patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
-            patch.object(oracle.subprocess, "Popen", side_effect=wait_worker_then_timeout),
+            patch.object(oracle.subprocess, "Popen", side_effect=rewrite_gcc),
+            patch.object(oracle, "_collect_unreaped", side_effect=wait_worker_then_timeout),
             contextlib.redirect_stdout(output),
         ):
             rc = oracle.main(report_path=self.report)
@@ -315,16 +312,73 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(self.report.read_text(encoding="utf-8"), before)
 
         worker_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
-        deadline = time.monotonic() + 3.0
-        alive = True
+        self.assertTrue(
+            self._wait_pid_terminated(worker_pid),
+            "compiler descendant ignoring SIGTERM must be killed on timeout",
+        )
+
+    @staticmethod
+    def _is_pid_running(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        rparen = stat.rfind(")")
+        if rparen != -1:
+            fields = stat[rparen + 2 :].split()
+            if fields and fields[0] in ("Z", "X", "x"):
+                return False
+        return True
+
+    def _wait_pid_terminated(self, pid: int, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            try:
-                os.kill(worker_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
+            if not self._is_pid_running(pid):
+                return True
             time.sleep(0.02)
-        self.assertFalse(alive, "compiler descendant ignoring SIGTERM must be killed on timeout")
+        return not self._is_pid_running(pid)
+
+    def test_interrupt_after_leader_exit_kills_pipe_holding_descendant(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        worker_pid_file = self.root / "pipe_holder.pid"
+        worker_code = (
+            f"import os, pathlib, signal, time; "
+            f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            f"time.sleep(60)"
+        )
+        # Leader spawns a descendant inheriting stdout/stderr pipes, then exits immediately.
+        leader_code = (
+            f"import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {worker_code!r}])"
+        )
+        def interrupt_after_leader_exits(proc, cmd, timeout):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if (
+                    worker_pid_file.exists()
+                    and worker_pid_file.read_text(encoding="utf-8").strip()
+                    and oracle._wait_leader_unreaped(proc.pid, 0.0)
+                ):
+                    break
+                time.sleep(0.02)
+            raise KeyboardInterrupt()
+
+        with (
+            patch.object(oracle, "_collect_unreaped", side_effect=interrupt_after_leader_exits),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            oracle._run_isolated([sys.executable, "-c", leader_code], timeout=5.0, grace=0.05)
+
+        worker_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
+        self.assertTrue(
+            self._wait_pid_terminated(worker_pid),
+            "pipe-holding descendant must be killed on KeyboardInterrupt even after leader exits",
+        )
 
 
 if __name__ == "__main__":
