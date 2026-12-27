@@ -56,6 +56,7 @@ mod tests {
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_register_accesses() -> u32;
         fn fixture_gpu_owner_destroy(owner: *mut c_void);
         fn fixture_gpu_owner_retry(owner: *mut c_void);
         fn fixture_gpu_owner_lock(owner: *mut c_void) -> i32;
@@ -231,8 +232,11 @@ mod tests {
         );
 
         // Already-initialized state returns cached gpu_929 without re-reading strap.
-        // SAFETY: Changes mock boot strap register 0x1580 to prove cached path short-circuits.
-        unsafe { fixture_mmio_set(0x1580, 0x1) };
+        // SAFETY: Changes mock boot strap register 0x1580 and snapshots MMIO access counter.
+        let before_cached = unsafe {
+            fixture_mmio_set(0x1580, 0x1);
+            fixture_register_accesses()
+        };
         assert_eq!(
             // SAFETY: Test owns mock GV100 lease and already-initialized state.
             unsafe {
@@ -245,8 +249,10 @@ mod tests {
             },
             Ok(0xa5)
         );
+        // SAFETY: Confirms the cached path performed zero MMIO reads of strap 0x1580.
+        assert_eq!(unsafe { fixture_register_accesses() }, before_cached);
 
-        // Fresh state with strap=1 sets gpu_929 = 1 and initialized_1728 = true.
+        // Fresh state with strap=1 reads strap once and sets gpu_929 = 1, initialized_1728 = true.
         let mut fresh = rom_source::State::default();
         assert_eq!(
             // SAFETY: Test owns mock GV100 lease and fresh state.
@@ -260,6 +266,8 @@ mod tests {
             },
             Ok(1)
         );
+        // SAFETY: Confirms the uncached path performed exactly one MMIO read of strap 0x1580.
+        assert_eq!(unsafe { fixture_register_accesses() }, before_cached + 1);
         assert_eq!(
             fresh,
             rom_source::State {
