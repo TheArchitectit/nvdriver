@@ -145,6 +145,7 @@ MOCK_SPINLOCK_H = r"""
 typedef struct {
     int locked;
 } spinlock_t;
+#define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
 void spin_lock_init(spinlock_t *l);
 void mock_spin_lock(spinlock_t *l);
 void mock_spin_unlock(spinlock_t *l);
