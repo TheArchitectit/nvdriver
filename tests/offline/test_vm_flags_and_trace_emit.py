@@ -286,21 +286,42 @@ static int host_warn_calls;
         }                                                                    \
     } while (0)
 
+static int host_eval_count;
+static int host_eval_ret(int v) { host_eval_count++; return v; }
+static bool host_eval_bool(bool b) { host_eval_count++; return b; }
+
 int main(void)
 {
     nv_rs_trace_semsurf(NV_RS_SEMSURF_ATTACH, 1, 2, 3, 4, 0);
     nv_rs_trace_kms_flip(NV_RS_FLIP_DONE, 0, 1, 2, 0);
     nv_rs_trace_rm_op(1, 2, 3, 0);
 
-    CHECK(NV_RS_FAIL("host_mod", -5, "io err") == -5);
+    host_eval_count = 0;
+    CHECK(NV_RS_FAIL("host_mod", host_eval_ret(-5), "io err") == -5);
+    CHECK(host_eval_count == 1);
     CHECK(host_warn_calls == 1);
     CHECK(strstr(host_warn_buf, "host_mod: main: io err") != NULL);
 
-    CHECK(NV_RS_CHECK("host_mod", 0) == 0);
+    host_eval_count = 0;
+    CHECK(NV_RS_CHECK("host_mod", host_eval_ret(0)) == 0);
+    CHECK(host_eval_count == 1);
     CHECK(host_warn_calls == 1);
 
-    CHECK(NV_RS_WAIT_TIMEOUT("host_mod", true, 123, "reply") == true);
+    host_eval_count = 0;
+    CHECK(NV_RS_CHECK("host_mod", host_eval_ret(-19)) == -19);
+    CHECK(host_eval_count == 1);
     CHECK(host_warn_calls == 2);
+    CHECK(strstr(host_warn_buf, "= -19") != NULL);
+
+    host_eval_count = 0;
+    CHECK(NV_RS_WAIT_TIMEOUT("host_mod", host_eval_bool(false), 123, "reply") == false);
+    CHECK(host_eval_count == 1);
+    CHECK(host_warn_calls == 2);
+
+    host_eval_count = 0;
+    CHECK(NV_RS_WAIT_TIMEOUT("host_mod", host_eval_bool(true), 123, "reply") == true);
+    CHECK(host_eval_count == 1);
+    CHECK(host_warn_calls == 3);
     CHECK(strstr(host_warn_buf, "within 123 ms") != NULL);
     return 0;
 }
