@@ -22,14 +22,15 @@ static int valid_bdf(const char *s)
 {
 	size_t i;
 
-	if (!s || s[0] == '\0')
+	if (!s || strlen(s) != 12 || s[4] != ':' || s[7] != ':' || s[10] != '.')
 		return 0;
-	for (i = 0; s[i] != '\0'; i++) {
-		unsigned char c = (unsigned char)s[i];
-		if (!isxdigit(c) && c != ':' && c != '.')
+	for (i = 0; i < 12; i++) {
+		if (i == 4 || i == 7 || i == 10)
+			continue;
+		if (!isxdigit((unsigned char)s[i]))
 			return 0;
 	}
-	return strchr(s, ':') != NULL && strchr(s, '.') != NULL && strstr(s, "..") == NULL;
+	return (s[8] == '0' || s[8] == '1') && s[11] >= '0' && s[11] <= '7';
 }
 
 int main(int argc, char **argv)

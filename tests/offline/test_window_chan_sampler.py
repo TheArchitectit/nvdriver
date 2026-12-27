@@ -31,16 +31,19 @@ static int env_int(const char *name) {
 }
 
 static uint32_t *g_bar = NULL;
+static int g_bar_fd = -1;
 static int g_mmaps = 0;
 static int g_munmaps = 0;
 static int g_opens = 0;
+static int g_closes = 0;
 static int g_tick = 0;
 
 extern int __real_open(const char *path, int flags, ...);
 int __wrap_open(const char *path, int flags, ...) {
     if (path && strncmp(path, "/sys/bus/pci/devices/", 21) == 0) {
         g_opens++;
-        return dup(0);
+        g_bar_fd = 900;
+        return g_bar_fd;
     }
     mode_t mode = 0;
     if (flags & 0100) {
@@ -51,6 +54,24 @@ int __wrap_open(const char *path, int flags, ...) {
         return __real_open(path, flags, mode);
     }
     return __real_open(path, flags);
+}
+
+extern int __real_close(int fd);
+int __wrap_close(int fd) {
+    if (g_bar_fd >= 0 && fd == g_bar_fd) {
+        g_closes++;
+        return 0;
+    }
+    return __real_close(fd);
+}
+
+extern int __real_fflush(FILE *stream);
+int __wrap_fflush(FILE *stream) {
+    if (stream == stdout && env_int("FAIL_FFLUSH")) {
+        errno = EPIPE;
+        return EOF;
+    }
+    return __real_fflush(stream);
 }
 
 extern void *__real_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
@@ -113,7 +134,8 @@ int __wrap_clock_gettime(clockid_t clk, struct timespec *ts) {
 
 __attribute__((destructor))
 static void dump_counters(void) {
-    fprintf(stderr, "MOCK_SAMPLER opens=%d mmaps=%d munmaps=%d\n", g_opens, g_mmaps, g_munmaps);
+    fprintf(stderr, "MOCK_SAMPLER opens=%d closes=%d mmaps=%d munmaps=%d\n",
+            g_opens, g_closes, g_mmaps, g_munmaps);
 }
 """
 
@@ -132,6 +154,8 @@ def _build_sampler(tmpdir: Path) -> Path:
             "-Wshadow",
             "-Werror",
             "-Wl,--wrap=open",
+            "-Wl,--wrap=close",
+            "-Wl,--wrap=fflush",
             "-Wl,--wrap=mmap",
             "-Wl,--wrap=munmap",
             "-Wl,--wrap=clock_gettime",
@@ -182,6 +206,7 @@ class WindowChanSamplerTests(unittest.TestCase):
         self.assertIn("100000060000 0 00000010 00000010", lines)
         c = self._counters(res.stderr)
         self.assertEqual(c["opens"], 1)
+        self.assertEqual(c["closes"], 1)
         self.assertEqual(c["mmaps"], 1)
         self.assertEqual(c["munmaps"], 1)
 
@@ -192,6 +217,11 @@ class WindowChanSamplerTests(unittest.TestCase):
             ("../etc", "1"),
             ("0000:01:00.0/foo", "1"),
             ("", "1"),
+            (":.", "1"),
+            ("0000::01.0", "1"),
+            ("0000:01:00.8", "1"),
+            ("0000:01:20.0", "1"),
+            ("0000:01:00.0a", "1"),
             ("0" * 120 + ":0.0", "1"),
             ("0000:01:00.0", "0"),
             ("0000:01:00.0", "-3"),
@@ -205,14 +235,25 @@ class WindowChanSamplerTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 2)
                 c = self._counters(res.stderr)
                 self.assertEqual(c["opens"], 0)
+                self.assertEqual(c["closes"], 0)
 
-    def test_mmap_failure_exits_1_cleanly(self) -> None:
+    def test_mmap_failure_exits_1_cleanly_and_closes_fd(self) -> None:
         res = self._run("0000:01:00.0", "1", extra_env={"FAIL_MMAP": "1"})
         self.assertEqual(res.returncode, 1)
         c = self._counters(res.stderr)
         self.assertEqual(c["opens"], 1)
+        self.assertEqual(c["closes"], 1)
         self.assertEqual(c["mmaps"], 0)
         self.assertEqual(c["munmaps"], 0)
+
+    def test_fflush_failure_exits_1_unmaps_and_closes_fd(self) -> None:
+        res = self._run("0000:01:00.0", "1", extra_env={"FAIL_FFLUSH": "1"})
+        self.assertEqual(res.returncode, 1)
+        c = self._counters(res.stderr)
+        self.assertEqual(c["opens"], 1)
+        self.assertEqual(c["closes"], 1)
+        self.assertEqual(c["mmaps"], 1)
+        self.assertEqual(c["munmaps"], 1)
 
 
 if __name__ == "__main__":
