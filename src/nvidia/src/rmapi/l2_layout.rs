@@ -228,8 +228,8 @@ mod tests {
         let mut empty = [0u8; 8];
         assert_eq!(fs_info(true, Some(&layout), &mut empty), NvStatus(0x10006));
 
-        // Count > 0x78 or undersized buffer -> INVALID_ARGUMENT.
-        let mut bad_count = [0u8; 8];
+        // Count > 0x78 (with a full-sized buffer) or undersized buffer -> INVALID_ARGUMENT.
+        let mut bad_count = [0u8; 8 + 0x20 * 0x79];
         put_u16(&mut bad_count, 0, 0x79);
         assert_eq!(
             fs_info(true, Some(&layout), &mut bad_count),
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(u32(q(11), 4), status::NOT_SUPPORTED.0);
 
         // On Volta, 0xa and 0xc return NOT_SUPPORTED; kind 4 with fbpas=None returns NOT_SUPPORTED;
-        // kind 0xf with ltcs != 0 aborts the whole control with NOT_SUPPORTED.
+        // kind 0xf with ltcs != 0 aborts the whole control with NOT_SUPPORTED before later entries.
         let mut volta_params = [0u8; 8 + 0x20 * 3];
         put_u16(&mut volta_params, 0, 3);
         put_u16(&mut volta_params, 8, 0xa);
@@ -298,25 +298,39 @@ mod tests {
         assert_eq!(u32(&volta_params, 8 + 0x20 + 4), status::NOT_SUPPORTED.0);
         assert_eq!(u32(&volta_params, 8 + 0x40 + 4), status::NOT_SUPPORTED.0);
 
-        let mut abort_0xf = [0u8; 8 + 0x20];
-        put_u16(&mut abort_0xf, 0, 1);
+        let mut abort_0xf = [0xaau8; 8 + 0x20 * 2];
+        put_u16(&mut abort_0xf, 0, 2);
         put_u16(&mut abort_0xf, 8, 0xf);
         put_u32(&mut abort_0xf, 8 + 8, 0); // FBP 0 has ltcs = 0b11 != 0
+        put_u16(&mut abort_0xf, 8 + 0x20, 1); // valid query that must remain untouched
         assert_eq!(
             fs_info(true, Some(&layout), &mut abort_0xf),
             status::NOT_SUPPORTED
         );
+        assert!(abort_0xf[8 + 0x20 + 2..].iter().all(|&b| b == 0xaa));
 
         // GM107/GM108 fallback (layout == None): kind 1 -> 0, kind 2 -> 1, kind 3 -> 0, kind 4 -> 0.
-        let mut gm107 = [0u8; 8 + 0x20 * 4];
+        let mut gm107 = [0xaau8; 8 + 0x20 * 4];
         put_u16(&mut gm107, 0, 4);
         for (i, kind) in [1u16, 2, 3, 4].iter().enumerate() {
             put_u16(&mut gm107, 8 + i * 0x20, *kind);
         }
         assert_eq!(fs_info(false, None, &mut gm107), status::OK);
-        assert_eq!(get_u64(&gm107, 8 + 0x10), 0);
-        assert_eq!(u32(&gm107, 8 + 0x20 + 0xc), 1);
-        assert_eq!(u32(&gm107, 8 + 0x40 + 0xc), 0);
-        assert_eq!(u32(&gm107, 8 + 0x60 + 0xc), 0);
+        assert_eq!(
+            (u32(&gm107, 8 + 4), get_u64(&gm107, 8 + 0x10)),
+            (status::OK.0, 0)
+        );
+        assert_eq!(
+            (u32(&gm107, 8 + 0x20 + 4), u32(&gm107, 8 + 0x20 + 0xc)),
+            (status::OK.0, 1)
+        );
+        assert_eq!(
+            (u32(&gm107, 8 + 0x40 + 4), u32(&gm107, 8 + 0x40 + 0xc)),
+            (status::OK.0, 0)
+        );
+        assert_eq!(
+            (u32(&gm107, 8 + 0x60 + 4), u32(&gm107, 8 + 0x60 + 0xc)),
+            (status::OK.0, 0)
+        );
     }
 }
