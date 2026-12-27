@@ -340,57 +340,47 @@ mod tests {
         let mut gp_op = unsafe { gp_lease.lock_register_io().unwrap() };
 
         // Foreign guard, non-GV100 GPU, and foreign PCI token are rejected.
-        assert_eq!(
-            // SAFETY: Verifies foreign operation guard rejection.
-            unsafe { initialize_bif_fifo(&gv_lease, &mut gp_op, gv100.pci) },
-            Err(Error::ForeignGpu)
-        );
-        assert_eq!(
-            // SAFETY: Verifies non-GV100 GPU rejection.
-            unsafe { initialize_bif_fifo(&gp_lease, &mut gp_op, gp106.pci) },
-            Err(Error::Gpu(-95))
-        );
-        assert_eq!(
-            // SAFETY: Verifies foreign PCI pointer rejection.
-            unsafe { initialize_bif_fifo(&gv_lease, &mut gv_op, gp106.pci) },
-            Err(Error::ForeignGpu)
-        );
+        // SAFETY: Single-threaded test holds `gp_op` exclusively and owns `gv100.pci`;
+        // `initialize_bif_fifo` validates GPU/PCI identity before touching registers.
+        let foreign_guard = unsafe { initialize_bif_fifo(&gv_lease, &mut gp_op, gv100.pci) };
+        assert_eq!(foreign_guard, Err(Error::ForeignGpu));
+        // SAFETY: Single-threaded test holds `gp_op` exclusively and owns `gp106.pci`;
+        // `initialize_bif_fifo` checks GPU architecture before touching registers.
+        let non_gv100 = unsafe { initialize_bif_fifo(&gp_lease, &mut gp_op, gp106.pci) };
+        assert_eq!(non_gv100, Err(Error::Gpu(-95)));
+        // SAFETY: Single-threaded test holds `gv_op` exclusively and owns `gp106.pci`;
+        // `initialize_bif_fifo` validates PCI ownership before touching registers.
+        let foreign_pci = unsafe { initialize_bif_fifo(&gv_lease, &mut gv_op, gp106.pci) };
+        assert_eq!(foreign_pci, Err(Error::ForeignGpu));
 
         // Matching GV100 GPU reads BAR0 config shadow 0x88014/0x88018 and writes 0x12d0.
-        // SAFETY: Configures single-threaded MMIO mock registers for BIF FIFO shadow setup.
+        // SAFETY: Single-threaded host unit test owns the mock MMIO fixture.
         unsafe {
             fixture_mmio_set(0x88014, 0xfc00_0000);
             fixture_mmio_set(0x88018, 0x0000_00ab);
         }
-        // SAFETY: Test owns mock GV100 GPU, matching operation guard, and PCI token.
-        assert_eq!(
-            unsafe { initialize_bif_fifo(&gv_lease, &mut gv_op, gv100.pci) },
-            Ok(())
-        );
-        // SAFETY: Reads back single-threaded MMIO mock register 0x12d0.
-        assert_eq!(
-            unsafe { fixture_mmio_get(0x12d0) },
-            (0xfc00_0000u32 >> 26) | (0xab << 6)
-        );
+        // SAFETY: Single-threaded test holds `gv_op` exclusively on matching mock GV100 GPU
+        // and `gv100.pci` with no concurrent register I/O.
+        let bif_res = unsafe { initialize_bif_fifo(&gv_lease, &mut gv_op, gv100.pci) };
+        assert_eq!(bif_res, Ok(()));
+        // SAFETY: Single-threaded host unit test reads back mock MMIO register `0x12d0`.
+        let reg_12d0 = unsafe { fixture_mmio_get(0x12d0) };
+        assert_eq!(reg_12d0, (0xfc00_0000u32 >> 26) | (0xab << 6));
 
         // Capacity discovery: 0 -> Executed(0x40), >2048 -> UnsupportedCapacity, override -> Ok.
-        // SAFETY: Sets mock CHRAM capacity register 0x2008 to 0.
+        // SAFETY: Single-threaded host unit test owns the mock MMIO fixture.
         unsafe { fixture_mmio_set(0x2008, 0) };
-        assert_eq!(
-            // SAFETY: Exercises zero-capacity error path.
-            unsafe { DiscoveredCapacity::discover(&gv_lease, &mut gv_op, None) }.err(),
-            Some(Error::Executed(NvStatus(0x40)))
-        );
+        // SAFETY: Single-threaded test holds `gv_op` exclusively on matching mock GV100 GPU.
+        let zero_cap = unsafe { DiscoveredCapacity::discover(&gv_lease, &mut gv_op, None) };
+        assert_eq!(zero_cap.err(), Some(Error::Executed(NvStatus(0x40))));
 
-        // SAFETY: Sets mock CHRAM capacity register 0x2008 above 2048-channel ceiling.
+        // SAFETY: Single-threaded host unit test owns the mock MMIO fixture.
         unsafe { fixture_mmio_set(0x2008, 4096) };
-        assert_eq!(
-            // SAFETY: Exercises >2048 channel ceiling rejection.
-            unsafe { DiscoveredCapacity::discover(&gv_lease, &mut gv_op, None) }.err(),
-            Some(Error::UnsupportedCapacity)
-        );
+        // SAFETY: Single-threaded test holds `gv_op` exclusively on matching mock GV100 GPU.
+        let over_cap = unsafe { DiscoveredCapacity::discover(&gv_lease, &mut gv_op, None) };
+        assert_eq!(over_cap.err(), Some(Error::UnsupportedCapacity));
 
-        // SAFETY: Exercises registry_override clamping 4096 down to 64 channels.
+        // SAFETY: Single-threaded test holds `gv_op` exclusively on matching mock GV100 GPU.
         let discovered = unsafe { DiscoveredCapacity::discover(&gv_lease, &mut gv_op, Some(64)) }
             .expect("override to 64 must succeed");
         assert_eq!(discovered.capacity().channels, 64);
@@ -406,7 +396,7 @@ mod tests {
         // SAFETY: Single-threaded test acquires mock GV100 operation guard exclusively.
         let mut op = unsafe { gv_lease.lock_register_io().unwrap() };
 
-        // SAFETY: Seeds MMIO mock registers read by override and timeout paths.
+        // SAFETY: Single-threaded host unit test owns the mock MMIO fixture.
         unsafe {
             fixture_mmio_set(0x2800, 0x00ff_00ff);
             fixture_mmio_set(0x4000, 0x1111_1111);
@@ -426,12 +416,12 @@ mod tests {
                 value: 0x2222_2222,
             },
         ];
-        // SAFETY: Test owns mock GV100 GPU and matching operation guard.
-        assert_eq!(
-            unsafe { reset_register_children(&gv_lease, &mut op, masks, 1, &overrides) },
-            Ok(())
-        );
-        // SAFETY: Reads back mock MMIO registers written by `reset_register_children`.
+        // SAFETY: Single-threaded test holds `op` exclusively on matching mock GV100 GPU with
+        // no concurrent hardware IRQs or register accesses.
+        let reset_res =
+            unsafe { reset_register_children(&gv_lease, &mut op, masks, 1, &overrides) };
+        assert_eq!(reset_res, Ok(()));
+        // SAFETY: Single-threaded host unit test reads back mock MMIO registers.
         unsafe {
             assert_eq!(fixture_mmio_get(0x2528), masks.scheduler);
             assert_eq!(fixture_mmio_get(0x2100), u32::MAX);
@@ -440,38 +430,38 @@ mod tests {
             assert_eq!(fixture_mmio_get(0x4000), 0x1111_1111);
         }
 
-        // SAFETY: Test owns mock GV100 GPU and matching operation guard.
-        assert_eq!(
-            unsafe { load_timeout_tail(&gv_lease, &mut op, 2, 0, false) },
-            Ok(())
-        );
-        // SAFETY: Reads back mock MMIO registers written by `load_timeout_tail`.
+        // SAFETY: Single-threaded test holds `op` exclusively on matching mock GV100 GPU.
+        let timeout_res = unsafe { load_timeout_tail(&gv_lease, &mut op, 2, 0, false) };
+        assert_eq!(timeout_res, Ok(()));
+        // SAFETY: Single-threaded host unit test reads back mock MMIO registers.
         unsafe {
             assert_eq!(fixture_mmio_get(0x2a04), 0xc000_0000 | 1_000_000);
             assert_eq!(fixture_mmio_get(0x4012c), 1_000_000);
             assert_eq!(fixture_mmio_get(0x4212c), 1_000_000);
         }
 
-        // SAFETY: Seeds distinct pre-write value at 0x2a0c to prove write ordering.
+        // SAFETY: Single-threaded host unit test owns the mock MMIO fixture.
         unsafe { fixture_mmio_set(0x2a0c, 0x1234_5678) };
         let mut sched = MockScheduling { events: Vec::new() };
-        assert_eq!(
-            // SAFETY: Verifies invalid enabled+zero timeslice rejection before scheduling.
-            unsafe { set_timeslice(&gv_lease, &mut op, &mut sched, true, 0) },
-            Err(Error::Executed(NvStatus(0x1f)))
-        );
+        // SAFETY: Single-threaded test holds `op` exclusively and `MockScheduling` never
+        // reacquires GPU locks; `set_timeslice` rejects enabled+zero before mutating state.
+        let zero_ts = unsafe { set_timeslice(&gv_lease, &mut op, &mut sched, true, 0) };
+        assert_eq!(zero_ts, Err(Error::Executed(NvStatus(0x1f))));
         assert!(sched.events.is_empty());
+        // SAFETY: Single-threaded host unit test reads back mock MMIO register `0x2a0c`.
+        let untouched_2a0c = unsafe { fixture_mmio_get(0x2a0c) };
+        assert_eq!(untouched_2a0c, 0x1234_5678);
 
-        // SAFETY: Test owns mock GV100 GPU, matching operation guard, and mock scheduler.
-        assert_eq!(
-            unsafe { set_timeslice(&gv_lease, &mut op, &mut sched, true, 0x100) },
-            Ok(())
-        );
+        // SAFETY: Single-threaded test holds `op` exclusively and `MockScheduling` reuses it
+        // without recursive lock acquisition.
+        let ok_ts = unsafe { set_timeslice(&gv_lease, &mut op, &mut sched, true, 0x100) };
+        assert_eq!(ok_ts, Ok(()));
         assert_eq!(
             sched.events,
             std::vec![("disable", 0x1234_5678), ("enable", 0x8000_0100)]
         );
-        // SAFETY: Reads back mock MMIO register 0x2a0c written by `set_timeslice`.
-        assert_eq!(unsafe { fixture_mmio_get(0x2a0c) }, 0x8000_0100);
+        // SAFETY: Single-threaded host unit test reads back mock MMIO register `0x2a0c`.
+        let updated_2a0c = unsafe { fixture_mmio_get(0x2a0c) };
+        assert_eq!(updated_2a0c, 0x8000_0100);
     }
 }
