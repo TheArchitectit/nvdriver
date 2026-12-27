@@ -453,16 +453,22 @@ mod tests {
             std::vec![(IMEMC, AINCW | SECURE | 0x204), (IMEMD, 0xabcd_0001)]
         );
 
-        // Non-load phases preserve streaming state, whereas PreOsLoad clears it.
+        // Non-load phases preserve streaming state, whereas PreOsLoad clears both IMEM and DMEM.
         backend.io.writes.clear();
         backend.phase(Phase::DevinitExecute);
         backend.write_imem_word(0x208, 0xabcd_0002, true).unwrap();
-        assert_eq!(backend.io.writes, std::vec![(IMEMD, 0xabcd_0002)]);
+        backend.write_dmem_word(0x40, 0x10).unwrap();
+        assert_eq!(
+            backend.io.writes,
+            std::vec![(IMEMD, 0xabcd_0002), (DMEMC, AINCW | 0x40), (DMEMD, 0x10)]
+        );
 
         backend.io.writes.clear();
         backend.phase(Phase::PreOsLoad);
-        backend.write_dmem_word(0x40, 0x10).unwrap();
+        // Contiguous IMEM (0x20c) and DMEM (0x44) must both re-emit IMEMC/DMEMC after PreOsLoad.
+        backend.write_imem_word(0x20c, 0xabcd_0003, true).unwrap();
         backend.write_dmem_word(0x44, 0x20).unwrap();
+        backend.write_dmem_word(0x48, 0x21).unwrap();
         backend.write_dmem_word(0x80, 0x30).unwrap();
         // read_dmem_word writes bare DMEMC (no AINCW) and invalidates dmem_next.
         backend.io.regs.insert(DMEMD, 0xdead_beef);
@@ -472,9 +478,11 @@ mod tests {
         assert_eq!(
             backend.io.writes,
             std::vec![
-                (DMEMC, AINCW | 0x40),
-                (DMEMD, 0x10),
+                (IMEMC, AINCW | SECURE | 0x20c),
+                (IMEMD, 0xabcd_0003),
+                (DMEMC, AINCW | 0x44),
                 (DMEMD, 0x20),
+                (DMEMD, 0x21),
                 (DMEMC, AINCW | 0x80),
                 (DMEMD, 0x30),
                 (DMEMC, 0x40),
@@ -552,6 +560,19 @@ mod tests {
             })
         );
         assert_eq!(backend.io.writes, std::vec![(BOOTVEC, 0x120)]);
+
+        // Readback mismatch on DMACTL aborts before writing CPUCTL.
+        backend.io.writes.clear();
+        backend.io.readback_override = Some((DMACTL, 1));
+        assert_eq!(
+            backend.execute(0x120),
+            Err(Error::Readback {
+                register: DMACTL,
+                expected: 0,
+                actual: 1,
+            })
+        );
+        assert_eq!(backend.io.writes, std::vec![(BOOTVEC, 0x120), (DMACTL, 0)]);
         backend.io.readback_override = None;
 
         // Read/write/reset errnos map to Error::Io and Error::Reset.
