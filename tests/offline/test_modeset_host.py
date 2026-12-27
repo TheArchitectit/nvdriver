@@ -1872,6 +1872,7 @@ TEST_HARNESS_C = textwrap.dedent(
 
         u32 bh = 99, bd = 99, bs = 99;
         nv_rs_kms_boot_route(d1, &bh, &bd, &bs);
+        assert(bh == 0u && bd == 0u && bs == 0u);
         ops.set_drm_master(0x101u, 1234u, 5555ULL);
         assert(M.set_drm_master_calls == 1 && M.last_drm_master_pid == 1234u);
 
