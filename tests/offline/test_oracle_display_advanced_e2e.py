@@ -36,21 +36,25 @@ def _wait_pid_file(path: Path, timeout: float = 5.0) -> int:
     raise AssertionError(f"timed out waiting for PID file {path}")
 
 
+def _proc_state(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat[rparen + 2 :].split()
+    return fields[0] if fields else None
+
+
 def _is_pid_running(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return False
-    rparen = stat.rfind(")")
-    if rparen != -1:
-        fields = stat[rparen + 2 :].split()
-        if fields and fields[0] in ("Z", "X", "x"):
-            return False
-    return True
+    state = _proc_state(pid)
+    return state is not None and state not in ("Z", "X", "x")
 
 
 def _wait_pid_gone(pid: int, timeout: float = 3.0) -> bool:
@@ -131,29 +135,58 @@ class OracleDisplayAdvancedE2eCleanupTests(unittest.TestCase):
             tmp_path = Path(tmp)
             leader_pid_file = tmp_path / "leader.pid"
             desc_pid_file = tmp_path / "desc.pid"
-            # Leader exits naturally shortly after spawning detached descendant with closed pipes.
+            # Leader spawns detached descendant with closed pipes and exits immediately.
             fake = _write_fake_cargo_with_detached_descendant(
                 tmp_path,
                 leader_pid_file,
                 desc_pid_file,
-                leader_sleep=0.15,
+                leader_sleep=0.0,
             )
+            real_wait_unreaped = mod._wait_leader_unreaped
+            leader_exited = threading.Event()
+            cancel_sender = threading.Event()
+            sigint_sent = threading.Event()
+            observed_state: list[str | None] = []
+            calls = 0
 
-            def send_sigint_when_ready() -> None:
-                _wait_pid_file(leader_pid_file)
-                _wait_pid_file(desc_pid_file)
-                time.sleep(0.05)
-                os.kill(os.getpid(), signal.SIGINT)
+            def wait_and_hold_for_sigint(pid: int, grace: float) -> bool:
+                nonlocal calls
+                calls += 1
+                exited = real_wait_unreaped(pid, grace)
+                if calls == 1 and exited:
+                    _wait_pid_file(desc_pid_file)
+                    leader_exited.set()
+                    sigint_sent.wait(timeout=5.0)
+                    # Give Python a brief slice to deliver the queued SIGINT before returning.
+                    deadline = time.monotonic() + 1.0
+                    while time.monotonic() < deadline:
+                        time.sleep(0.01)
+                return exited
 
-            sender = threading.Thread(target=send_sigint_when_ready, daemon=True)
+            def send_sigint_when_leader_zombie() -> None:
+                if not leader_exited.wait(timeout=5.0) or cancel_sender.is_set():
+                    return
+                leader_pid = _wait_pid_file(leader_pid_file)
+                observed_state.append(_proc_state(leader_pid))
+                if not cancel_sender.is_set():
+                    os.kill(os.getpid(), signal.SIGINT)
+                sigint_sent.set()
+
+            sender = threading.Thread(target=send_sigint_when_leader_zombie, daemon=True)
             sender.start()
             try:
-                with mock.patch.object(mod, "_resolve_cargo", return_value=str(fake)):
+                with (
+                    mock.patch.object(mod, "_resolve_cargo", return_value=str(fake)),
+                    mock.patch.object(mod, "_wait_leader_unreaped", side_effect=wait_and_hold_for_sigint),
+                ):
                     with self.assertRaises(KeyboardInterrupt):
                         mod.check_e2e_boot_to_kms_rust()
             finally:
+                cancel_sender.set()
+                leader_exited.set()
                 sender.join(timeout=5.0)
 
+            self.assertEqual(observed_state, ["Z"])
             self.assertTrue(_wait_pid_gone(_wait_pid_file(leader_pid_file)))
             self.assertTrue(
                 _wait_pid_gone(_wait_pid_file(desc_pid_file)),

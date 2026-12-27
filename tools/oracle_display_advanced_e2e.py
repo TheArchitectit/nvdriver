@@ -735,8 +735,8 @@ def _collect_unreaped(
             output=b"".join(chunks["stdout"]),
             stderr=b"".join(chunks["stderr"]),
         )
-    stdout = b"".join(chunks["stdout"]).decode("utf-8", errors="replace").replace("\r\n", "\n")
-    stderr = b"".join(chunks["stderr"]).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    stdout = b"".join(chunks["stdout"]).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    stderr = b"".join(chunks["stderr"]).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return stdout, stderr
 
 
