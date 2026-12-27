@@ -66,15 +66,30 @@ def _wait_pid_file(path: Path, timeout: float = 5.0) -> int:
     raise AssertionError(f"timed out waiting for PID file {path}")
 
 
+def _is_pid_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    rparen = stat.rfind(")")
+    if rparen != -1:
+        fields = stat[rparen + 2 :].split()
+        if fields and fields[0] in ("Z", "X", "x"):
+            return False
+    return True
+
+
 def _wait_pid_gone(pid: int, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not _is_pid_running(pid):
             return True
         time.sleep(0.02)
-    return False
+    return not _is_pid_running(pid)
 
 
 class CargoTestRunnersTest(unittest.TestCase):
@@ -125,24 +140,21 @@ class CargoTestRunnersTest(unittest.TestCase):
             leader_pid_file = tmp_path / "leader.pid"
             desc_pid_file = tmp_path / "desc.pid"
             fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
-            real_popen = subprocess.Popen
+            orig_wait_unreaped = runner._wait_leader_unreaped
             received_timeouts: list[float | None] = []
+            calls = 0
 
-            def wait_ready_then_timeout(*args, **kwargs):
-                proc = real_popen(*args, **kwargs)
-                orig_wait = proc.wait
-
-                def bounded_wait(timeout=None):
+            def wait_ready_then_timeout(pid, timeout):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
                     received_timeouts.append(timeout)
                     _wait_pid_file(leader_pid_file)
                     _wait_pid_file(desc_pid_file)
-                    proc.wait = orig_wait
-                    return orig_wait(timeout=0.05)
+                    return orig_wait_unreaped(pid, 0.05)
+                return orig_wait_unreaped(pid, timeout)
 
-                proc.wait = bounded_wait
-                return proc
-
-            with mock.patch.object(runner.subprocess, "Popen", side_effect=wait_ready_then_timeout):
+            with mock.patch.object(runner, "_wait_leader_unreaped", side_effect=wait_ready_then_timeout):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
             self.assertEqual(received_timeouts, [10])
@@ -161,32 +173,22 @@ class CargoTestRunnersTest(unittest.TestCase):
             leader_pid_file = tmp_path / "leader.pid"
             desc_pid_file = tmp_path / "desc.pid"
             fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
-            real_popen = subprocess.Popen
             orig_wait_unreaped = runner._wait_leader_unreaped
+            calls = 0
 
-            def interrupting_popen(*args, **kwargs):
-                proc = real_popen(*args, **kwargs)
-                orig_wait = proc.wait
-
-                def wait_then_interrupt(timeout=None):
+            def wait_with_sigints(pid, timeout):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
                     _wait_pid_file(leader_pid_file)
                     _wait_pid_file(desc_pid_file)
-                    proc.wait = orig_wait
                     os.kill(os.getpid(), signal.SIGINT)
-                    return orig_wait(timeout=timeout)
-
-                proc.wait = wait_then_interrupt
-                return proc
-
-            def wait_with_second_sigint(pid, grace):
+                    return orig_wait_unreaped(pid, timeout)
                 # Deliver a second SIGINT while cleanup is in progress; must not abort SIGKILL.
                 os.kill(os.getpid(), signal.SIGINT)
-                return orig_wait_unreaped(pid, grace)
+                return orig_wait_unreaped(pid, timeout)
 
-            with (
-                mock.patch.object(runner.subprocess, "Popen", side_effect=interrupting_popen),
-                mock.patch.object(runner, "_wait_leader_unreaped", side_effect=wait_with_second_sigint),
-            ):
+            with mock.patch.object(runner, "_wait_leader_unreaped", side_effect=wait_with_sigints):
                 with self.assertRaises(KeyboardInterrupt):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
             leader_pid = _wait_pid_file(leader_pid_file)
