@@ -49,10 +49,27 @@ static int env_int(const char *name) {
     return (v && *v) ? atoi(v) : 0;
 }
 
-#define MAX_CTX_TRACK 256
-static CUcontext g_ctx_alive[MAX_CTX_TRACK];
-static int g_ctx_live = 0;
-static int g_ctx_invalid_d = 0;
+#define MAX_TRACK 512
+typedef struct {
+    void *alive[MAX_TRACK];
+    int live;
+    int invalid_d;
+} HandleTrack;
+
+static HandleTrack g_ctx_track, g_mod_track, g_stream_track, g_ev_track;
+
+static void track_add(HandleTrack *t, void *h) {
+    if (t->live < MAX_TRACK) t->alive[t->live++] = h;
+}
+static void track_remove(HandleTrack *t, void *h) {
+    for (int i = 0; i < t->live; i++) {
+        if (t->alive[i] == h) {
+            t->alive[i] = t->alive[--t->live];
+            return;
+        }
+    }
+    t->invalid_d++;
+}
 
 static int g_ctx_c = 0, g_ctx_d = 0;
 static int g_mod_c = 0, g_mod_d = 0;
@@ -77,22 +94,12 @@ CUresult cuCtxCreate_v2(CUcontext *ctx, unsigned int flags, CUdevice dev) {
     (void)flags; (void)dev;
     g_last_ctx_failed = 0;
     CUcontext h = (CUcontext)(uintptr_t)(0x1000 + (++g_ctx_c));
-    if (g_ctx_live < MAX_CTX_TRACK) {
-        g_ctx_alive[g_ctx_live++] = h;
-    }
+    track_add(&g_ctx_track, h);
     *ctx = h;
     return 0;
 }
 CUresult cuCtxDestroy_v2(CUcontext ctx) {
-    int found = 0;
-    for (int i = 0; i < g_ctx_live; i++) {
-        if (g_ctx_alive[i] == ctx) {
-            g_ctx_alive[i] = g_ctx_alive[--g_ctx_live];
-            found = 1;
-            break;
-        }
-    }
-    if (!found) g_ctx_invalid_d++;
+    track_remove(&g_ctx_track, ctx);
     g_ctx_d++;
     int at = env_int("FAIL_CTX_DESTROY_AT");
     if (at && g_ctx_d == at) return 700;
@@ -115,10 +122,11 @@ CUresult cuCtxSynchronize(void) { return 0; }
 CUresult cuModuleLoadData(CUmodule *mod, const void *img) {
     (void)img;
     *mod = (CUmodule)(uintptr_t)(0x2000 + (++g_mod_c));
+    track_add(&g_mod_track, *mod);
     return 0;
 }
 CUresult cuModuleUnload(CUmodule mod) {
-    (void)mod;
+    track_remove(&g_mod_track, mod);
     if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_mod_d++;
     int at = env_int("FAIL_MOD_UNLOAD_AT");
@@ -161,10 +169,11 @@ CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t bytes) {
 CUresult cuStreamCreate(CUstream *s, unsigned int flags) {
     (void)flags;
     *s = (CUstream)(uintptr_t)(0x4000 + (++g_stream_c));
+    track_add(&g_stream_track, *s);
     return 0;
 }
 CUresult cuStreamDestroy_v2(CUstream s) {
-    (void)s;
+    track_remove(&g_stream_track, s);
     if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_stream_d++;
     int at = env_int("FAIL_STREAM_DESTROY_AT");
@@ -175,10 +184,11 @@ CUresult cuStreamSynchronize(CUstream s) { (void)s; return 0; }
 CUresult cuEventCreate(CUevent *e, unsigned int flags) {
     (void)flags;
     *e = (CUevent)(uintptr_t)(0x5000 + (++g_ev_c));
+    track_add(&g_ev_track, *e);
     return 0;
 }
 CUresult cuEventDestroy_v2(CUevent e) {
-    (void)e;
+    track_remove(&g_ev_track, e);
     if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
     g_ev_d++;
     int at = env_int("FAIL_EV_DESTROY_AT");
@@ -205,10 +215,15 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned
 
 __attribute__((destructor))
 static void dump_counters(void) {
-    fprintf(stderr, "STUB_COUNTERS ctx=%d/%d mod=%d/%d mem=%d/%d stream=%d/%d ev=%d/%d bad_after_ctx=%d/0 live_ctx=%d/0 invalid_ctx_d=%d/0\n",
+    fprintf(stderr, "STUB_COUNTERS ctx=%d/%d mod=%d/%d mem=%d/%d stream=%d/%d ev=%d/%d bad_after_ctx=%d/0 "
+            "live_ctx=%d/0 invalid_ctx_d=%d/0 live_mod=%d/0 invalid_mod_d=%d/0 "
+            "live_stream=%d/0 invalid_stream_d=%d/0 live_ev=%d/0 invalid_ev_d=%d/0\n",
             g_ctx_c, g_ctx_d, g_mod_c, g_mod_d, g_mem_c, g_mem_d,
             g_stream_c, g_stream_d, g_ev_c, g_ev_d, g_bad_op_after_ctx_fail,
-            g_ctx_live, g_ctx_invalid_d);
+            g_ctx_track.live, g_ctx_track.invalid_d,
+            g_mod_track.live, g_mod_track.invalid_d,
+            g_stream_track.live, g_stream_track.invalid_d,
+            g_ev_track.live, g_ev_track.invalid_d);
 }
 """
 
@@ -332,6 +347,9 @@ class CudaDynamicScaleStressTests(unittest.TestCase):
                 self.assertEqual(f["mem"], want_mem, f)
                 self.assertEqual(f["mod"], want_mod, f)
                 self.assertEqual(f["bad_after_ctx"], "0/0", f)
+                for key in ("live_ctx", "invalid_ctx_d", "invalid_mod_d",
+                            "invalid_stream_d", "invalid_ev_d"):
+                    self.assertEqual(f[key], "0/0", f)
 
 
 if __name__ == "__main__":
