@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import signal
 import statistics
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_mmu_arena_zero.rs'
@@ -33,28 +36,7 @@ def validate_reduction(b,c):
 
 
 def _run_cargo_build(cmd, cwd):
- proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, start_new_session=True)
- try:
-  proc.communicate(timeout=CARGO_BUILD_TIMEOUT)
- except BaseException:
-  try:
-   os.killpg(proc.pid, signal.SIGTERM)
-  except ProcessLookupError:
-   pass
-  try:
-   proc.communicate(timeout=5)
-  except subprocess.TimeoutExpired:
-   pass
-  try:
-   os.killpg(proc.pid, signal.SIGKILL)
-  except ProcessLookupError:
-   pass
-  if proc.poll() is None:
-   proc.communicate()
-  raise
- if proc.returncode != 0:
-  raise subprocess.CalledProcessError(proc.returncode, cmd)
-
+ run_process_group(cmd, cwd=cwd, stdout=subprocess.DEVNULL, check=True, timeout=CARGO_BUILD_TIMEOUT)
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
