@@ -2,11 +2,13 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import signal
+import sys
 import unittest
 import tempfile
 import subprocess
 from contextlib import ExitStack, redirect_stderr
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_gsp_sections.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 SUBPROCESS_TIMEOUT=30
@@ -17,6 +19,46 @@ def _bounded_run(command,*args,**kwargs):
 def _git(*args):
  return _bounded_run(['git',*args],check=True)
 class ReviewRegressionTests(unittest.TestCase):
+ def test_cargo_build_exit_status(self):
+  mod._run_cargo_build([sys.executable, '-c', 'pass'], None)
+  with self.assertRaises(subprocess.CalledProcessError) as raised:
+   mod._run_cargo_build([sys.executable, '-c', 'raise SystemExit(7)'], None)
+  self.assertEqual(raised.exception.returncode, 7)
+ def test_cargo_timeout_kills_group_before_reaping_leader(self):
+  cmd = ['cargo']
+  timeout = subprocess.TimeoutExpired(cmd, 1)
+  proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
+  proc.communicate.side_effect = [timeout, ('', '')]
+  proc.wait.side_effect = [timeout, 0]
+  with (
+   patch.object(subprocess, 'Popen', return_value=proc),
+   patch.object(os, 'waitid', create=True),
+   patch.object(os, 'killpg') as kill,
+   self.assertRaises(subprocess.TimeoutExpired) as raised,
+  ):
+   mod._run_cargo_build(cmd, None, timeout=1)
+  self.assertIs(raised.exception, timeout)
+  kill.assert_called_once_with(1234, signal.SIGKILL)
+  proc.communicate.assert_called_once()
+  proc.wait.assert_called_once_with(timeout=1)
+ def test_checkout_timeout_uses_bounded_process_group(self):
+  timeout = subprocess.TimeoutExpired(['git'], 1)
+  proc = MagicMock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
+  proc.__enter__.return_value = proc
+  proc.communicate.side_effect = timeout
+  with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+   path = Path(tmp) / 'checkout'
+   with (
+    patch.object(mod, 'registered_worktree', return_value=False),
+    patch.object(subprocess, 'Popen', return_value=proc) as popen,
+    patch.object(os, 'waitid', create=True),
+    patch.object(os, 'killpg') as kill,
+    self.assertRaises(subprocess.TimeoutExpired) as raised,
+   ):
+    mod.private_worktree(stack, path, 'HEAD')
+  self.assertIs(raised.exception, timeout)
+  self.assertTrue(popen.call_args.kwargs['start_new_session'])
+  kill.assert_called_once_with(1234, signal.SIGKILL)
  def setUp(self):
   # Fixture Git commands (including those inside the benchmark helper) must
   # not inherit developer hooks, signing, or injected configuration.

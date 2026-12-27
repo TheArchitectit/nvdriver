@@ -9,10 +9,12 @@ from pathlib import Path
 import platform
 import statistics
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_gsp_sections.rs'
@@ -27,19 +29,7 @@ def validate_oracle(proof):
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 
 def _run_cargo_build(cmd,cwd,timeout=CARGO_TIMEOUT):
- proc=subprocess.Popen(cmd,cwd=cwd,stdout=subprocess.DEVNULL,start_new_session=True)
- try:
-  rc=proc.wait(timeout=timeout)
- except BaseException:
-  try:os.killpg(proc.pid,signal.SIGTERM)
-  except ProcessLookupError:pass
-  try:proc.wait(timeout=5)
-  except subprocess.TimeoutExpired:pass
-  try:os.killpg(proc.pid,signal.SIGKILL)
-  except ProcessLookupError:pass
-  if proc.poll() is None:proc.wait()
-  raise
- if rc!=0:raise subprocess.CalledProcessError(rc,cmd)
+ run_process_group(cmd,cwd=cwd,stdout=subprocess.DEVNULL,timeout=timeout,check=True)
 
 def git_blob(revision,path):
  return subprocess.check_output(['git','show',f'{revision}:{path}'],cwd=ROOT,timeout=GIT_TIMEOUT)
@@ -111,7 +101,7 @@ def private_worktree(stack,path,revision):
  if path.exists() or path.is_symlink() or registered_worktree(path):
   raise RuntimeError('private worktree path already exists')
  try:
-  subprocess.run(['git','worktree','add','--detach',str(path),revision],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
+  run_process_group(['git','worktree','add','--detach',str(path),revision],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
  except BaseException as exc:
   # A failed checkout hook may already have registered this unique private
   # path. Without a recorded creation identity retain it for recovery.
