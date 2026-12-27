@@ -350,7 +350,9 @@ mod tests {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_live_dma() -> u32;
+        fn fixture_dma_sync_cpu_count() -> u32;
         fn fixture_fail_context_closes(count: u32);
+        fn fixture_fail_unmaps(count: u32);
     }
 
     struct MockRegIo {
@@ -639,10 +641,15 @@ mod tests {
         }
 
         assert_eq!(ring.header(2), Ok(expected[7]));
-        // Packet read requires acquire_payload on the same index first.
+        // Packet read requires acquire_payload on the same index first and performs a CPU sync.
         assert_eq!(ring.packet(2), Err(INVALID_STATE));
         assert_eq!(ring.acquire_payload(1), Err(INVALID_STATE));
+        // SAFETY: `fixture_dma_sync_cpu_count` reads a plain single-threaded test counter.
+        let syncs_before = unsafe { fixture_dma_sync_cpu_count() };
         assert_eq!(ring.acquire_payload(2), Ok(()));
+        // SAFETY: `fixture_dma_sync_cpu_count` reads a plain single-threaded test counter.
+        let syncs_after = unsafe { fixture_dma_sync_cpu_count() };
+        assert_eq!(syncs_after, syncs_before + 1);
         assert_eq!(ring.packet(1), Err(INVALID_STATE));
         assert_eq!(ring.packet(2), Ok(Packet(expected)));
 
@@ -667,26 +674,37 @@ mod tests {
         assert_eq!(ring.clear_nonreplayable_interrupt(), Err(NvStatus(0x3f)));
         assert_eq!(ring.publish_get(3), Err(INVALID_STATE));
 
-        // Quiescence close retries cleanly after a transient DMA context close failure,
-        // keeping registers alive until cleanup succeeds and blocking reactivation.
-        // SAFETY: `fixture_fail_context_closes` configures the single-threaded mock DMA fixture.
-        unsafe { fixture_fail_context_closes(1) };
+        // Quiescence close retries cleanly after a transient DMA unmap failure (leaving
+        // `mapping` still `Some` so the `retiring` guard alone blocks reactivation) and then
+        // after a transient DMA context close failure.
+        // SAFETY: `fixture_fail_unmaps` configures the single-threaded mock DMA fixture.
+        unsafe { fixture_fail_unmaps(1) };
         // SAFETY: no producer or IRQ runs in this unit test.
-        let first_close = unsafe { ring.close_after_quiescence() };
-        assert!(matches!(first_close, Err(Error::Dma(_))));
+        let unmap_fail = unsafe { ring.close_after_quiescence() };
+        assert!(matches!(unmap_fail, Err(Error::Dma(_))));
+        assert!(ring.mapping.is_some());
         assert_eq!(drops.get(), 0);
         assert_eq!(ring.header(0), Err(INVALID_STATE));
 
-        // Reactivation is permanently forbidden once retiring.
+        // Reactivation is permanently forbidden once retiring even while `mapping` is still `Some`.
         let drops3 = Rc::new(Cell::new(0));
         // SAFETY: single-threaded host unit test with no hardware producer/IRQ; `activate` checks
         // ring state before modifying ownership or exposing backing memory.
         let reactivate = unsafe { ring.activate(TrackedRegs::new(drops3.clone())) };
         match reactivate {
             Err((Error::State, regs3)) => drop(regs3),
-            _ => panic!("retiring ring must refuse reactivation"),
+            _ => panic!("retiring ring must refuse reactivation while mapping is retained"),
         }
         assert_eq!(drops3.get(), 1);
+
+        // Next retry unmaps+releases but hits a transient context-close failure, retaining regs.
+        // SAFETY: `fixture_fail_context_closes` configures the single-threaded mock DMA fixture.
+        unsafe { fixture_fail_context_closes(1) };
+        // SAFETY: no producer or IRQ runs in this unit test.
+        let first_close = unsafe { ring.close_after_quiescence() };
+        assert!(matches!(first_close, Err(Error::Dma(_))));
+        assert!(ring.mapping.is_none());
+        assert_eq!(drops.get(), 0);
 
         // Retry succeeds and returns the retained register owner.
         // SAFETY: single-threaded host unit test; no concurrent producer or IRQ accesses the mock
