@@ -2338,6 +2338,7 @@ class ModesetHostTests(unittest.TestCase):
             "-Wextra",
             "-Werror",
             "-Wno-unused-parameter",
+            "-Wno-unused-function",
             f"-I{inc}",
             f"-I{REPO_ROOT / 'kernel-open' / 'nvidia-modeset'}",
             f"-I{REPO_ROOT / 'kernel-open' / 'common'}",
