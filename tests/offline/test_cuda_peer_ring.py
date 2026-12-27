@@ -7,11 +7,6 @@ import subprocess
 import tempfile
 import unittest
 
-try:
-    from ._process_group import run_process_group
-except ImportError:
-    from _process_group import run_process_group
-
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -20,7 +15,7 @@ def build_probe(directory, name):
     source = ROOT / "tools" / (name + ".c")
     stub = Path(__file__).with_name("cuda_peer_ring_stub.c")
     cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-    run_process_group(
+    subprocess.run(
         [*cc, "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
          "-ldl", "-o", str(probe)],
         check=True,
