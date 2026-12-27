@@ -172,6 +172,7 @@ class OracleDisplayAdvancedE2eCleanupTests(unittest.TestCase):
                     os.kill(os.getpid(), signal.SIGINT)
                 sigint_sent.set()
 
+            prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
             sender = threading.Thread(target=send_sigint_when_leader_zombie, daemon=True)
             sender.start()
             try:
@@ -185,6 +186,7 @@ class OracleDisplayAdvancedE2eCleanupTests(unittest.TestCase):
                 cancel_sender.set()
                 leader_exited.set()
                 sender.join(timeout=5.0)
+                signal.signal(signal.SIGINT, prev_sigint)
 
             self.assertEqual(observed_state, ["Z"])
             self.assertTrue(_wait_pid_gone(_wait_pid_file(leader_pid_file)))
