@@ -462,8 +462,11 @@ int main(void)
 
     /* 3. RegisterGpu / UnregisterGpu and SessionCreate / Destroy succeed with matching ABI. */
     assert(nvUvmInterfaceRegisterGpu(NULL, &gpu_info) == NV_ERR_INVALID_ARGUMENT);
+    assert(mock_register_gpu_calls == 0);
     assert(nvUvmInterfaceRegisterGpu(&uuid, &gpu_info) == NV_OK);
+    assert(mock_register_gpu_calls == 1);
     assert(nvUvmInterfaceRegisterGpu(&uuid, &gpu_info) == NV_OK); /* duplicate bumps refcount */
+    assert(mock_register_gpu_calls == 2);
     assert(mock_dma_mask_calls == 2 && mock_last_dma_mask == DMA_BIT_MASK(47));
     nvUvmInterfaceUnregisterGpu(&uuid);
     nvUvmInterfaceUnregisterGpu(&uuid);
