@@ -17,12 +17,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CARGO_TEST_TIMEOUT = 300
 sys.path.insert(0, str(ROOT / "tools"))
 from rmapi_binary_emulator import Emulator, read_original_section  # noqa: E402
 
@@ -685,12 +687,39 @@ def check_e2e_boot_to_kms_rust() -> dict:
         "--lib",
         "gpu::display::display_channels::tests",
     ]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     diffs = []
+    try:
+        stdout, stderr = proc.communicate(timeout=CARGO_TEST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=grace)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        diffs.append({"timeout_seconds": CARGO_TEST_TIMEOUT})
+        return {
+            "name": "e2e_boot_to_kms_rust_pipeline",
+            "passed": False,
+            "cases": 5,
+            "diffs": diffs,
+        }
     if proc.returncode != 0:
-        diffs.append({"returncode": proc.returncode, "stderr": proc.stderr[-500:], "stdout": proc.stdout[-500:]})
+        diffs.append({"returncode": proc.returncode, "stderr": stderr[-500:], "stdout": stdout[-500:]})
     for must_pass in ("e2e_boot_to_kms_full_pipeline", "advanced_display_dp_mst_vrr_hdr10_and_unlocked_framelock"):
-        if f"{must_pass} ... ok" not in proc.stdout:
+        if f"{must_pass} ... ok" not in stdout:
             diffs.append({"missing_passed_test": must_pass})
     return {
         "name": "e2e_boot_to_kms_rust_pipeline",
