@@ -579,6 +579,8 @@ MOCK_HEADERS: dict[str, str] = {
             int total_file_refs;
             int active_iomaps;
             int active_hrtimers;
+            int active_rm_gpu_opens;
+            int active_rm_bar1_maps;
 
             /* Time */
             unsigned long jiffies_val;
@@ -707,6 +709,7 @@ MOCK_HEADERS: dict[str, str] = {
 
         void mock_modeset_reset(void);
         void mock_modeset_assert_clean(void);
+        void mock_run_delayed_work(struct delayed_work *dwork);
 
         /* Kernel mock function declarations */
         void mutex_lock(struct mutex *m);
@@ -868,6 +871,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     struct workqueue_struct *system_freezable_wq = &g_kms_wq;
     static struct work_struct *g_pending_works[32];
     static int g_pending_work_count = 0;
+    static struct delayed_work *g_pending_dworks[16];
+    static int g_pending_dwork_count = 0;
 
     static void drain_pending_works(void) {
         if (!M.run_work_inline || M.active_spinlocks > 0 || M.active_mutex_locks > 0)
@@ -918,6 +923,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
             M.page_used[i] = false;
         }
         g_pending_work_count = 0;
+        g_pending_dwork_count = 0;
     }
 
     void mock_modeset_assert_clean(void)
@@ -931,8 +937,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.total_file_refs == 0);
         assert(M.active_iomaps == 0);
         assert(M.active_hrtimers == 0);
+        assert(M.active_rm_gpu_opens == 0);
+        assert(M.active_rm_bar1_maps == 0);
+        for (int i = 0; i < MOCK_MAX_IRQ_SLOTS; i++)
+            assert(!M.irq_slots[i].used);
         assert(M.live_allocs == 0);
         assert(g_pending_work_count == 0);
+        assert(g_pending_dwork_count == 0);
     }
 
     /* ---- Locks & Rwsem ---- */
@@ -1062,19 +1073,48 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return true;
     }
+    static void pending_dwork_add(struct delayed_work *dwork) {
+        if (!dwork) return;
+        for (int i = 0; i < g_pending_dwork_count; i++) {
+            if (g_pending_dworks[i] == dwork)
+                return;
+        }
+        assert(g_pending_dwork_count < 16);
+        g_pending_dworks[g_pending_dwork_count++] = dwork;
+    }
+    static bool pending_dwork_remove(struct delayed_work *dwork) {
+        for (int i = 0; i < g_pending_dwork_count; i++) {
+            if (g_pending_dworks[i] == dwork) {
+                g_pending_dworks[i] = g_pending_dworks[--g_pending_dwork_count];
+                return true;
+            }
+        }
+        return false;
+    }
+    void mock_run_delayed_work(struct delayed_work *dwork) {
+        assert(dwork != NULL && dwork->work.func != NULL);
+        pending_dwork_remove(dwork);
+        if (M.last_delayed_work == dwork)
+            M.last_delayed_work = NULL;
+        dwork->work.func(&dwork->work);
+    }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
         (void)wq; (void)delay;
+        pending_dwork_add(dwork);
         M.last_delayed_work = dwork;
         return true;
     }
     bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
         (void)wq; (void)delay;
+        pending_dwork_add(dwork);
         M.last_delayed_work = dwork;
         return true;
     }
     bool cancel_delayed_work(struct delayed_work *dwork) {
-        if (M.last_delayed_work == dwork) { M.last_delayed_work = NULL; return true; }
-        return false;
+        bool was_pending = pending_dwork_remove(dwork);
+        if (M.last_delayed_work == dwork)
+            M.last_delayed_work = NULL;
+        return was_pending;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
@@ -1277,10 +1317,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp) {
         (void)gpu_id; (void)sp;
         M.open_gpu_calls++;
+        if (M.open_gpu_rc == 0)
+            M.active_rm_gpu_opens++;
         return M.open_gpu_rc;
     }
     void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp) {
         (void)gpu_id; (void)sp;
+        assert(M.active_rm_gpu_opens > 0);
+        M.active_rm_gpu_opens--;
         M.close_gpu_calls++;
     }
     void nv_rs_modeset_op(void *sp, void *ops_cmd) {
@@ -1419,10 +1463,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (M.bar1_map_rc) return M.bar1_map_rc;
         *out_bar1_phys = 0xe1000000ULL + vram_offset;
         *out_cookie = M.next_bar1_cookie++;
+        M.active_rm_bar1_maps++;
         return 0;
     }
     void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) {
         (void)gpu_id; (void)cookie;
+        assert(M.active_rm_bar1_maps > 0);
+        M.active_rm_bar1_maps--;
         M.bar1_unmap_calls++;
     }
     void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id)) {
@@ -2048,23 +2095,30 @@ TEST_HARNESS_C = textwrap.dedent(
         /* Real GPU vblank fallback uses delayed_work */
         assert(ops.enable_vblank(dev, 0) == 0);
         assert(M.last_delayed_work != NULL);
-        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        mock_run_delayed_work(M.last_delayed_work);
         assert(g_drm_vblank_calls == 1 && g_last_vblank_head == 0);
+        assert(M.last_delayed_work != NULL); /* re-armed by vblank work */
         ops.disable_vblank(dev, 0);
+        assert(M.last_delayed_work == NULL);
 
-        /* Virtual GPU (gpu_id=0) vblank uses hrtimer -> queues vblank_work */
+        /* Virtual GPU (gpu_id=0) vblank uses hrtimer -> queues vblank_work -> rearms hrtimer */
         struct nv_rs_kms_device *vdev = NULL;
         assert(ops.open_device(0u, &vdev) == 0 && vdev != NULL);
         assert(ops.enable_vblank(vdev, 1) == 0);
-        assert(M.last_hrtimer != NULL && M.last_hrtimer->active);
+        assert(M.last_hrtimer != NULL && M.last_hrtimer->active && M.active_hrtimers == 1);
+        ktime_t prev_expires = M.last_hrtimer->expires;
+        M.last_hrtimer->active = false;
+        M.active_hrtimers--;
         M.last_delayed_work = NULL;
         assert(M.last_hrtimer->function(M.last_hrtimer) == HRTIMER_NORESTART);
         assert(M.last_delayed_work != NULL);
         M.ktime_ns += 20 * NSEC_PER_MSEC;
-        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        mock_run_delayed_work(M.last_delayed_work);
         assert(g_drm_vblank_calls == 2 && g_last_vblank_head == 1);
+        assert(M.last_hrtimer->active && M.active_hrtimers == 1);
+        assert(M.last_hrtimer->expires > prev_expires);
         ops.disable_vblank(vdev, 1);
-        assert(M.active_hrtimers == 0);
+        assert(M.active_hrtimers == 0 && !M.last_hrtimer->active);
         ops.close_device(vdev);
 
         /* Virtual commit_head & move_cursor */
@@ -2126,11 +2180,12 @@ TEST_HARNESS_C = textwrap.dedent(
         ip.cmd = 33u; ip.size = sizeof(ev_int); ip.address = (u64)(uintptr_t)ev_int;
         assert(fops->unlocked_ioctl(&filp, NV_RS_NVKMS_IOCTL_IOWR, (unsigned long)(uintptr_t)&ip) == 0);
 
-        /* GET_NEXT_EVENT (cmd=32) on empty queue -> valid == 0 */
+        /* GET_NEXT_EVENT (cmd=32) on empty queue -> reply clears valid byte (offset 8) to 0 */
         u8 ev_buf[48];
-        memset(ev_buf, 0, sizeof(ev_buf));
+        memset(ev_buf, 0xaa, sizeof(ev_buf));
         ip.cmd = 32u; ip.size = sizeof(ev_buf); ip.address = (u64)(uintptr_t)ev_buf;
         assert(fops->unlocked_ioctl(&filp, NV_RS_NVKMS_IOCTL_IOWR, (unsigned long)(uintptr_t)&ip) == 0);
+        assert(ev_buf[8] == 0);
 
         /* ALLOC_SWAP_GROUP without ownership -> -EPERM */
         u32 sg_alloc[10];
