@@ -172,12 +172,26 @@ mod tests {
         assert_eq!(log.reply(1, 1, &mut long), status::INVALID_PARAM_STRUCT);
         assert!(long.iter().all(|&b| b == 0x55));
 
-        // Insert 102 distinct samples: wraps to place=2, overwrites slots 0 and 1.
-        for i in 0..102u32 {
+        // Insert 100 distinct samples so the cursor wraps to place=0 while previous sample is slot 99.
+        for i in 0..100u32 {
+            log.note(1_000 + i, 500 + i, || Some(u64::from(i) * 10 + 1));
+        }
+        let mut wrap_dup_called = false;
+        log.note(1_099, 599, || {
+            wrap_dup_called = true;
+            Some(888_888)
+        });
+        assert!(!wrap_dup_called);
+        let mut buf = [0u8; REPLY_BYTES];
+        assert_eq!(log.reply(0x20, 2, &mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 4), 0);
+
+        // Insert 2 more distinct samples (100 and 101): advances to place=2, overwriting slots 0 and 1.
+        for i in 100..102u32 {
             let gpc = if i == 101 { u32::MAX - 10 } else { 1_000 + i };
             log.note(gpc, 500 + i, || Some(u64::from(i) * 10 + 1));
         }
-        // Duplicate of slot 1 (the last inserted sample) is ignored across the wrap boundary.
+        // Duplicate of slot 1 (the last inserted sample) is ignored after overwriting.
         let mut dup_called = false;
         log.note(u32::MAX - 10, 601, || {
             dup_called = true;
@@ -185,7 +199,6 @@ mod tests {
         });
         assert!(!dup_called);
 
-        let mut buf = [0u8; REPLY_BYTES];
         assert_eq!(log.reply(0x20, 2, &mut buf), status::OK);
         assert_eq!(get_u32(&buf, 4), (2 * RECORD_BYTES) as u32);
         // Slot 0 now holds sample 100.
