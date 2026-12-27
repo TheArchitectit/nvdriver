@@ -540,8 +540,8 @@ MOCK_HEADERS: dict[str, str] = {
         typedef struct { int locked; } spinlock_t;
         #define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
         static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
-        #define lockdep_assert_held(l) do { (void)(l); } while (0)
-        #define lockdep_is_held(l) (1)
+        #define lockdep_assert_held(l) assert((l)->locked != 0)
+        #define lockdep_is_held(l) ((l)->locked != 0)
 
         struct rw_semaphore { int readers; int writer; };
         #define DECLARE_RWSEM(x) struct rw_semaphore x = { 0, 0 }
@@ -1438,6 +1438,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     struct workqueue_struct *system_freezable_wq = &g_wq;
     static struct work_struct *g_pending_works[32];
     static int g_pending_work_count = 0;
+    static struct delayed_work *g_pending_dworks[16];
+    static int g_pending_dwork_count = 0;
     static struct class g_devnode_class = { .name = "nvidia-rs-compat" };
 
     static void drain_pending_works(void) {
@@ -1486,6 +1488,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
             M.pid_pool[i].refs = 0;
         }
         g_pending_work_count = 0;
+        g_pending_dwork_count = 0;
     }
 
     void mock_rmapi_assert_clean(void)
@@ -1509,6 +1512,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.current_mm.mmap_read_locks == 0);
         assert(atomic64_read(&M.current_mm.pinned_vm) == 0);
         assert(g_pending_work_count == 0);
+        assert(g_pending_dwork_count == 0);
     }
 
     /* ---- Locks ---- */
@@ -1686,10 +1690,20 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
         (void)wq; (void)delay;
         M.last_delayed_work = dwork;
+        for (int i = 0; i < g_pending_dwork_count; i++)
+            if (g_pending_dworks[i] == dwork) return false;
+        assert(g_pending_dwork_count < 16);
+        g_pending_dworks[g_pending_dwork_count++] = dwork;
         return true;
     }
     bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
-        return queue_delayed_work(wq, dwork, delay);
+        (void)wq; (void)delay;
+        M.last_delayed_work = dwork;
+        for (int i = 0; i < g_pending_dwork_count; i++)
+            if (g_pending_dworks[i] == dwork) return true;
+        assert(g_pending_dwork_count < 16);
+        g_pending_dworks[g_pending_dwork_count++] = dwork;
+        return false;
     }
     bool schedule_work(struct work_struct *work) { return queue_work(system_wq, work); }
     bool schedule_delayed_work(struct delayed_work *dwork, unsigned long delay) {
@@ -1700,8 +1714,22 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return false;
     }
     bool cancel_delayed_work(struct delayed_work *dwork) {
-        if (M.last_delayed_work == dwork) { M.last_delayed_work = NULL; return true; }
-        return false;
+        bool found = false;
+        for (int i = 0; i < g_pending_dwork_count; i++) {
+            if (g_pending_dworks[i] == dwork) {
+                for (int j = i + 1; j < g_pending_dwork_count; j++)
+                    g_pending_dworks[j - 1] = g_pending_dworks[j];
+                g_pending_dwork_count--;
+                found = true;
+                break;
+            }
+        }
+        if (M.last_delayed_work == dwork) {
+            M.last_delayed_work = g_pending_dwork_count > 0
+                ? g_pending_dworks[g_pending_dwork_count - 1]
+                : NULL;
+        }
+        return found;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
@@ -2477,6 +2505,8 @@ TEST_HARNESS_C = textwrap.dedent(
     extern void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
     extern void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);
     extern void nv_rs_rmapi_bar1_static_clear(u32 gpu_id);
+    extern void nv_rs_rmapi_node_lock(void);
+    extern void nv_rs_rmapi_node_unlock(void);
 
     struct reader_ctx {
         int reads;
@@ -2728,7 +2758,9 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_rmapi_pause_user_mappings(gpu_id, true);
         nv_rs_rmapi_pause_user_mappings(gpu_id, false);
         nv_rs_rmapi_fail_user_mappings(gpu_id);
+        nv_rs_rmapi_node_lock();
         nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id);
+        nv_rs_rmapi_node_unlock();
 
         /* PCI DMA retire / unmap */
         struct nv_rs_pci pci_stub = { .id = 1 };
