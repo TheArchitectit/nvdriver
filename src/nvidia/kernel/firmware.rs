@@ -221,6 +221,7 @@ impl Drop for Firmware {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
 
