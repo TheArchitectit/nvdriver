@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import shutil
 import signal
 import struct
@@ -676,40 +677,91 @@ def _resolve_cargo() -> str:
     return "cargo"
 
 
-def _wait_leader_unreaped(pid: int, grace: float) -> None:
+def _wait_leader_unreaped(pid: int, grace: float) -> bool:
     deadline = time.monotonic() + grace
     while True:
         try:
             res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
-            return
+            return True
         if res is not None:
-            return
+            return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return
+            return False
         time.sleep(min(0.02, remaining))
 
 
-def _terminate_process_group(proc: subprocess.Popen[str], grace: float = 2.0) -> None:
-    if proc.returncode is None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        _wait_leader_unreaped(proc.pid, grace)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    for stream in (proc.stdout, proc.stderr):
-        if stream is not None:
-            stream.close()
-    if proc.returncode is None:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+def _collect_unreaped(
+    proc: subprocess.Popen[bytes], cmd: list[str], timeout: float
+) -> tuple[str, str]:
+    """Read stdout/stderr and wait for leader exit without reaping the leader PID."""
+    deadline = time.monotonic() + timeout
+    chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
+    with selectors.DefaultSelector() as sel:
+        if proc.stdout is not None:
+            sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(
+                    cmd,
+                    timeout,
+                    output=b"".join(chunks["stdout"]),
+                    stderr=b"".join(chunks["stderr"]),
+                )
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise subprocess.TimeoutExpired(
+                    cmd,
+                    timeout,
+                    output=b"".join(chunks["stdout"]),
+                    stderr=b"".join(chunks["stderr"]),
+                )
+            for key, _ in events:
+                data = os.read(key.fd, 65536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                else:
+                    chunks[key.data].append(data)
+
+    remaining = max(0.0, deadline - time.monotonic())
+    if not _wait_leader_unreaped(proc.pid, remaining):
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=b"".join(chunks["stdout"]),
+            stderr=b"".join(chunks["stderr"]),
+        )
+    stdout = b"".join(chunks["stdout"]).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    stderr = b"".join(chunks["stderr"]).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return stdout, stderr
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes], grace: float = 2.0) -> None:
+    try:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            _wait_leader_unreaped(proc.pid, grace)
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def check_e2e_boot_to_kms_rust() -> dict:
@@ -729,12 +781,11 @@ def check_e2e_boot_to_kms_rust() -> dict:
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     )
     diffs = []
     try:
-        stdout, stderr = proc.communicate(timeout=CARGO_TEST_TIMEOUT)
+        stdout, stderr = _collect_unreaped(proc, cmd, CARGO_TEST_TIMEOUT)
     except subprocess.TimeoutExpired:
         _terminate_process_group(proc)
         diffs.append({"timeout_seconds": CARGO_TEST_TIMEOUT})
@@ -747,6 +798,10 @@ def check_e2e_boot_to_kms_rust() -> dict:
     except BaseException:
         _terminate_process_group(proc)
         raise
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+    proc.wait()
     if proc.returncode != 0:
         diffs.append({"returncode": proc.returncode, "stderr": stderr[-500:], "stdout": stdout[-500:]})
     for must_pass in ("e2e_boot_to_kms_full_pipeline", "advanced_display_dp_mst_vrr_hdr10_and_unlocked_framelock"):
