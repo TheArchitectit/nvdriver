@@ -2,9 +2,15 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
+
+try:
+    from ._process_group import run_process_group
+except ImportError:
+    from _process_group import run_process_group
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -13,11 +19,12 @@ def build_probe(directory, name):
     probe = Path(directory) / name
     source = ROOT / "tools" / (name + ".c")
     stub = Path(__file__).with_name("cuda_peer_ring_stub.c")
-    cc = os.environ.get("CC", "cc")
-    subprocess.run(
-        [cc, "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
+    cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+    run_process_group(
+        [*cc, "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
          "-ldl", "-o", str(probe)],
         check=True,
+        timeout=60,
     )
     return probe
 
@@ -32,7 +39,7 @@ class PeerRingTests(unittest.TestCase):
                     env = {}
                     if flag:
                         env[flag] = "1"
-                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10)
+                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10, check=False)
                     report = json.loads(result.stdout)
                     self.assertEqual(report["rc"], code)
                     self.assertEqual(report["passed"], code == 0)
@@ -54,7 +61,7 @@ class PeerRingTests(unittest.TestCase):
             probe = build_probe(directory, "cuda_multigpu_parity")
             for env in ({"FAIL_PEER_CONTEXT": "1"}, {"FAIL_PEER_CONTEXT": "2"}, {"PEER_UNSUPPORTED": "1"}):
                 with self.subTest(env=env):
-                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10)
+                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10, check=False)
                     self.assertNotIn("enable after failed context selection", result.stderr)
                     self.assertEqual(result.returncode, 1)
                     report = json.loads(result.stdout)
@@ -75,7 +82,7 @@ class PeerRingTests(unittest.TestCase):
             probe = build_probe(directory, "cuda_multigpu_parity")
 
             def run(fault="", at=0):
-                result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=10,
+                result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=10, check=False,
                                         env={"FAULT": fault, "AT": str(at)})
                 report = json.loads(result.stdout)
                 self.assertEqual(result.returncode, int(bool(fault)), result.stderr)
