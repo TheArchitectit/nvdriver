@@ -463,11 +463,11 @@ mod tests {
         assert_eq!(owner.state().fifo_enabled, Some(false));
         drop(op);
 
-        // Verify failed reset actually cleared PMC/command bits before recovery restores them.
+        // Verify failed reset actually cleared PMC bit 8 and PCI bus-master bit before recovery.
         // SAFETY: Single-threaded host unit test reads back mock MMIO state while no op is active.
         unsafe {
-            assert_ne!(fixture_mmio_get(0x200), 0x0000_0301);
-            assert_ne!(fixture_mmio_get(0x88004), 0x0000_0004);
+            assert_eq!(fixture_mmio_get(0x200), 0x0000_0201);
+            assert_eq!(fixture_mmio_get(0x88004), 0);
         }
 
         // Failed reset cannot close before explicit recovery.
