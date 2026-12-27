@@ -1,11 +1,13 @@
 import importlib.util
-import os
-import signal
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+try:
+    from ._process_group import run_process_group
+except ImportError:
+    from _process_group import run_process_group
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,43 +28,6 @@ def _load_module(relpath: str, name: str):
     assert spec.loader is not None
     spec.loader.exec_module(mod)
     return mod
-
-
-def _run_bounded(cmd: list[str], *, timeout: float = 120) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except BaseException:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                stream.close()
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        raise
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 class TestAspmAndClockCOracleGenerators(unittest.TestCase):
@@ -97,7 +62,12 @@ class TestAspmAndClockCOracleGenerators(unittest.TestCase):
 
     def test_all_seven_generators_pass_check_under_python_O(self):
         for rel in SCRIPTS:
-            proc = _run_bounded([sys.executable, "-O", str(ROOT / rel), "--check"], timeout=120)
+            proc = run_process_group(
+                [sys.executable, "-O", str(ROOT / rel), "--check"],
+                timeout=120,
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(
                 proc.returncode,
                 0,
