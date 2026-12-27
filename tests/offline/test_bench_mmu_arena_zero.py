@@ -8,6 +8,12 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+
+try:
+ from .git_isolation import fixture_env
+except ImportError:
+ from git_isolation import fixture_env
+
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_mmu_arena_zero.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 class ReviewRegressionTests(unittest.TestCase):
@@ -44,8 +50,8 @@ class ReviewRegressionTests(unittest.TestCase):
    root=Path(tmp)/'repo'
    workspace=Path(tmp)/'bench'
    pid_file=Path(tmp)/'worker.pid'
-   env={'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_COUNT':'0'}
-   with patch.dict(os.environ,env):
+   env={**fixture_env(),'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_COUNT':'0'}
+   with patch.dict(os.environ,env,clear=True):
     subprocess.run(['git','init','-q',str(root)],check=True,timeout=10)
     def git(*args):
      return subprocess.run(['git',*args],cwd=root,check=True,capture_output=True,timeout=10)
