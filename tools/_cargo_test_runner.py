@@ -5,57 +5,91 @@ import os
 import signal
 import subprocess
 import threading
+import time
 
 CARGO_TEST_TIMEOUT = 300
 CARGO_KILL_GRACE = 5
 
 
+def _wait_leader_unreaped(pid, grace):
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if res is not None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.02, remaining))
+
+
 def _cleanup_process_group(proc, grace):
+    if proc.returncode is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        pass
+    _wait_leader_unreaped(proc.pid, grace)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    if proc.poll() is None:
+    deadline = time.monotonic() + grace
+    while proc.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            proc.wait(timeout=grace)
+            proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
-            pass
+            break
 
 
 def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CARGO_KILL_GRACE):
     """Run `cargo test --manifest-path ...` in its own process group with timeout cleanup."""
     cmd = [cargo, "test", "--manifest-path", str(manifest_path)]
-    install_sigterm = threading.current_thread() is threading.main_thread()
-    prev_sigterm = signal.getsignal(signal.SIGTERM) if install_sigterm else None
-    installed = False
+    in_main = threading.current_thread() is threading.main_thread()
+    prev_handlers = {}
+    defer_signals = False
+    pending_signal = None
 
-    def _on_sigterm(_signum, _frame):
-        raise SystemExit(128 + signal.SIGTERM)
+    def _on_signal(signum, _frame):
+        nonlocal pending_signal
+        if defer_signals:
+            pending_signal = signum
+            return
+        if signum == signal.SIGTERM:
+            raise SystemExit(128 + signal.SIGTERM)
+        raise KeyboardInterrupt()
 
-    if install_sigterm and prev_sigterm is not signal.SIG_IGN:
-        signal.signal(signal.SIGTERM, _on_sigterm)
-        installed = True
+    if in_main:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev = signal.getsignal(sig)
+            if prev is not signal.SIG_IGN:
+                prev_handlers[sig] = prev
+                signal.signal(sig, _on_signal)
 
     proc = None
     try:
+        defer_signals = True
         proc = subprocess.Popen(cmd, start_new_session=True)
+        if pending_signal is not None:
+            if pending_signal == signal.SIGTERM:
+                raise SystemExit(128 + signal.SIGTERM)
+            raise KeyboardInterrupt()
+        defer_signals = False
         proc.wait(timeout=timeout)
     except BaseException:
+        defer_signals = True
         if proc is not None:
-            if installed:
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
             _cleanup_process_group(proc, grace)
         raise
     finally:
-        if installed:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd)

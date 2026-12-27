@@ -126,12 +126,14 @@ class CargoTestRunnersTest(unittest.TestCase):
             desc_pid_file = tmp_path / "desc.pid"
             fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
             real_popen = subprocess.Popen
+            received_timeouts: list[float | None] = []
 
             def wait_ready_then_timeout(*args, **kwargs):
                 proc = real_popen(*args, **kwargs)
                 orig_wait = proc.wait
 
                 def bounded_wait(timeout=None):
+                    received_timeouts.append(timeout)
                     _wait_pid_file(leader_pid_file)
                     _wait_pid_file(desc_pid_file)
                     proc.wait = orig_wait
@@ -143,6 +145,7 @@ class CargoTestRunnersTest(unittest.TestCase):
             with mock.patch.object(runner.subprocess, "Popen", side_effect=wait_ready_then_timeout):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
+            self.assertEqual(received_timeouts, [10])
             leader_pid = _wait_pid_file(leader_pid_file)
             desc_pid = _wait_pid_file(desc_pid_file)
             self.assertTrue(_wait_pid_gone(leader_pid), "leader process should be terminated")
@@ -151,38 +154,45 @@ class CargoTestRunnersTest(unittest.TestCase):
                 "descendant ignoring SIGTERM must be killed by unconditional SIGKILL",
             )
 
-    def test_run_cargo_test_keyboard_interrupt_kills_group(self):
+    def test_run_cargo_test_keyboard_interrupt_and_repeated_sigint_during_cleanup(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            pid_file = tmp_path / "leader.pid"
-            fake = _write_fake_cargo(
-                tmp_path,
-                f"""
-import os, pathlib, time
-pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
-time.sleep(60)
-""",
-            )
+            leader_pid_file = tmp_path / "leader.pid"
+            desc_pid_file = tmp_path / "desc.pid"
+            fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
             real_popen = subprocess.Popen
+            orig_wait_unreaped = runner._wait_leader_unreaped
 
             def interrupting_popen(*args, **kwargs):
                 proc = real_popen(*args, **kwargs)
                 orig_wait = proc.wait
 
                 def wait_then_interrupt(timeout=None):
-                    _wait_pid_file(pid_file)
+                    _wait_pid_file(leader_pid_file)
+                    _wait_pid_file(desc_pid_file)
                     proc.wait = orig_wait
-                    raise KeyboardInterrupt()
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return orig_wait(timeout=timeout)
 
                 proc.wait = wait_then_interrupt
                 return proc
 
-            with mock.patch.object(runner.subprocess, "Popen", side_effect=interrupting_popen):
+            def wait_with_second_sigint(pid, grace):
+                # Deliver a second SIGINT while cleanup is in progress; must not abort SIGKILL.
+                os.kill(os.getpid(), signal.SIGINT)
+                return orig_wait_unreaped(pid, grace)
+
+            with (
+                mock.patch.object(runner.subprocess, "Popen", side_effect=interrupting_popen),
+                mock.patch.object(runner, "_wait_leader_unreaped", side_effect=wait_with_second_sigint),
+            ):
                 with self.assertRaises(KeyboardInterrupt):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
-            leader_pid = _wait_pid_file(pid_file)
-            self.assertTrue(_wait_pid_gone(leader_pid), "process should be cleaned up on KeyboardInterrupt")
+            leader_pid = _wait_pid_file(leader_pid_file)
+            desc_pid = _wait_pid_file(desc_pid_file)
+            self.assertTrue(_wait_pid_gone(leader_pid), "leader must be cleaned up on SIGINT")
+            self.assertTrue(_wait_pid_gone(desc_pid), "second SIGINT during cleanup must not skip SIGKILL")
 
     def test_run_cargo_test_sigterm_cancels_isolated_group(self):
         with tempfile.TemporaryDirectory() as tmp:
