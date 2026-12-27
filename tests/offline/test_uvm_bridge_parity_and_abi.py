@@ -470,9 +470,11 @@ int main(void)
     assert(nvUvmInterfaceRegisterGpu(&uuid, &gpu_info) == NV_OK); /* duplicate bumps refcount */
     assert(mock_register_gpu_calls == 2);
     assert(mock_dma_mask_calls == 2 && mock_last_dma_mask == DMA_BIT_MASK(47));
+    int cancels_before_unreg = mock_cancel_delayed_calls;
     nvUvmInterfaceUnregisterGpu(&uuid);
+    assert(mock_unregister_gpu_calls == 1 && mock_cancel_delayed_calls == cancels_before_unreg);
     nvUvmInterfaceUnregisterGpu(&uuid);
-    assert(mock_unregister_gpu_calls == 2);
+    assert(mock_unregister_gpu_calls == 2 && mock_cancel_delayed_calls == cancels_before_unreg + 1);
 
     assert(nvUvmInterfaceSessionCreate(&sess, &plat_info) == NV_OK);
     assert(mock_session_create_calls == 1);
@@ -527,8 +529,9 @@ int main(void)
 #else
     nvUvmInterfaceDeRegisterUvmOps();
 #endif
+    int cancels_before_exit = mock_cancel_delayed_calls;
     mock_call_bridge_exit();
-    assert(mock_cancel_delayed_calls >= 1 && mock_release_completions_calls == 1);
+    assert(mock_cancel_delayed_calls == cancels_before_exit + 1 && mock_release_completions_calls == 1);
     puts("OK");
     return 0;
 }
