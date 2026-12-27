@@ -143,7 +143,9 @@ MOCK_MODULE_H = r"""
 #ifndef _MOCK_LINUX_MODULE_H
 #define _MOCK_LINUX_MODULE_H
 #include <linux/types.h>
+#ifndef EXPORT_SYMBOL
 #define EXPORT_SYMBOL(sym)
+#endif
 #define module_param(name, type, perm)
 #define MODULE_LICENSE(x)
 #define MODULE_AUTHOR(x)
@@ -238,7 +240,7 @@ MOCK_EMPTY_H = "/* mock header */\n"
 LINUX_EMPTY_HEADERS = [
     "acpi.h", "clk-provider.h", "clk.h", "completion.h", "console.h", "cpu.h",
     "cpufreq.h", "ctype.h", "delay.h", "dma-buf.h", "dma-map-ops.h", "dma-mapping.h",
-    "efi.h", "errno.h", "fb.h", "fdtable.h", "file.h", "gpio.h", "highmem.h",
+    "efi.h", "errno.h", "fb.h", "fdtable.h", "file.h", "gfp.h", "gpio.h", "highmem.h",
     "i2c.h", "init.h", "interconnect.h", "interrupt.h", "irq.h", "kernel.h",
     "kmod.h", "list.h", "memory.h", "memremap.h", "moduleparam.h", "mutex.h",
     "nodemask.h", "notifier.h", "of_device.h", "of_gpio.h", "of_platform.h",
@@ -470,10 +472,13 @@ int main(void)
     assert(mock_dma_mask_calls == 2 && mock_last_dma_mask == DMA_BIT_MASK(47));
     nvUvmInterfaceUnregisterGpu(&uuid);
     nvUvmInterfaceUnregisterGpu(&uuid);
+    assert(mock_unregister_gpu_calls == 2);
 
     assert(nvUvmInterfaceSessionCreate(&sess, &plat_info) == NV_OK);
+    assert(mock_session_create_calls == 1);
     assert((uintptr_t)sess == 0x5501ULL);
     assert(nvUvmInterfaceSessionDestroy(sess) == NV_OK);
+    assert(mock_session_destroy_calls == 1);
 
     /* 4. CSL helpers: NULL validation, >32 rotate limit, fresh IV, and authTag tail zeroing. */
     UvmCslContext csl;
@@ -556,35 +561,69 @@ def _write_mock_headers(inc_dir: Path) -> None:
 
 
 class UvmBridgeParityAndAbiTests(unittest.TestCase):
+    def _preprocess(self, compiler: str, inc_dir: Path, source: Path, extra_defines: list[str]) -> str:
+        cmd = [
+            compiler,
+            "-E",
+            "-P",
+            "-std=gnu11",
+            "-DEXPORT_SYMBOL(sym)=__NV_EXPORT__(sym)",
+            *extra_defines,
+            "-I",
+            str(inc_dir),
+            "-I",
+            str(UVM_BRIDGE_DIR),
+            str(source),
+        ]
+        res = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+        return res.stdout
+
     def test_symbol_parity_across_bridge_and_nvidia_exports(self) -> None:
-        bridge_c = UVM_BRIDGE_C.read_text(encoding="utf-8")
-        exports_h = UVM_BRIDGE_EXPORTS_H.read_text(encoding="utf-8")
-        iface_c = UVM_IFACE_EXPORTS_C.read_text(encoding="utf-8")
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("requires cc")
+        with tempfile.TemporaryDirectory() as tmp:
+            inc_dir = Path(tmp) / "include"
+            _write_mock_headers(inc_dir)
 
-        bridge_imports = set(re.findall(r"extern\s+[\w\s\*]+?\b(nv_rs_uvm_iface_\w+)\s*\(", bridge_c))
-        nvidia_exports = set(re.findall(r"EXPORT_SYMBOL\((nv_rs_uvm_iface_\w+)\)", iface_c))
-        self.assertGreaterEqual(len(bridge_imports), 80)
-        self.assertEqual(
-            bridge_imports - nvidia_exports,
-            set(),
-            f"uvm_bridge.c imports not exported by uvm_iface_exports.c: {sorted(bridge_imports - nvidia_exports)}",
-        )
+            iface_pp = self._preprocess(compiler, inc_dir, UVM_IFACE_EXPORTS_C, [])
+            nvidia_exports = set(re.findall(r"__NV_EXPORT__\(\s*(nv_rs_uvm_iface_\w+)\s*\)", iface_pp))
+            self.assertGreaterEqual(len(nvidia_exports), 80)
 
-        bridge_exported = set(re.findall(r"EXPORT_SYMBOL\((\w+)\)", bridge_c))
-        proto_decls = set(re.findall(r"^(?:NV_STATUS|void)\s+(\w+)\s*\(", exports_h, re.M))
-        self.assertEqual(bridge_exported, proto_decls)
-        self.assertEqual(len(bridge_exported), 82)
-        self.assertIn("nv_vma_start_write", bridge_exported)
+            r580_only = {"nvUvmInterfaceRegisterUvmCallbacks", "nvUvmInterfaceDeRegisterUvmOps"}
+            for label, defines, expect_r580_exports, expect_count in (
+                ("r580", [], True, 82),
+                ("r620", ["-DNV_RS_UVM_ABI_620=1"], False, 80),
+            ):
+                with self.subTest(abi=label):
+                    bridge_pp = self._preprocess(compiler, inc_dir, UVM_BRIDGE_C, defines)
+                    exports_pp = self._preprocess(compiler, inc_dir, UVM_BRIDGE_EXPORTS_H, defines)
 
-        # R580-only registration symbols must remain gated under #ifndef NV_RS_UVM_ABI_620.
-        self.assertRegex(
-            bridge_c,
-            r"#ifndef NV_RS_UVM_ABI_620\nNV_STATUS nvUvmInterfaceRegisterUvmCallbacks\(",
-        )
-        self.assertRegex(
-            bridge_c,
-            r"#ifndef NV_RS_UVM_ABI_620\nEXPORT_SYMBOL\(nvUvmInterfaceDeRegisterUvmOps\);",
-        )
+                    bridge_imports = set(
+                        re.findall(r"\bextern\s+[\w\s\*]+?\b(nv_rs_uvm_iface_\w+)\s*\(", bridge_pp)
+                    )
+                    self.assertGreaterEqual(len(bridge_imports), 80)
+                    self.assertEqual(
+                        bridge_imports - nvidia_exports,
+                        set(),
+                        f"uvm_bridge.c ({label}) imports not exported by uvm_iface_exports.c: "
+                        f"{sorted(bridge_imports - nvidia_exports)}",
+                    )
+
+                    bridge_exported = set(re.findall(r"__NV_EXPORT__\(\s*(\w+)\s*\)", bridge_pp))
+                    proto_decls = set(
+                        re.findall(r"(?:^|\n)\s*(?:NV_STATUS|u32|void)\s+(\w+)\s*\(", exports_pp)
+                    )
+                    proto_decls = {s for s in proto_decls if s.startswith(("nvUvmInterface", "nv_vma_"))}
+                    expected_exports = proto_decls if expect_r580_exports else (proto_decls - r580_only)
+                    self.assertEqual(bridge_exported, expected_exports)
+                    self.assertEqual(len(bridge_exported), expect_count)
+                    self.assertIn("nv_vma_start_write", bridge_exported)
+                    for sym in r580_only:
+                        if expect_r580_exports:
+                            self.assertIn(sym, bridge_exported)
+                        else:
+                            self.assertNotIn(sym, bridge_exported)
 
     def _compile_and_run(self, extra_defines: list[str]) -> None:
         compiler = shutil.which("cc")
