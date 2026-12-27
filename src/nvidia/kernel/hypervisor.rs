@@ -99,7 +99,18 @@ mod tests {
         assert_eq!(unlocked.roles(), [false, true, false]);
         assert!(unlocked.is_vgx_hyper());
 
-        assert_eq!(BuildProduct::current(), Err(UnresolvedBuildProduct));
+        if cfg!(nv_rs_build_product_resolved) {
+            assert_eq!(
+                BuildProduct::current(),
+                Ok(BuildProduct {
+                    dom0: cfg!(nv_rs_vgx_dom0),
+                    kvm: cfg!(nv_rs_vgx_kvm),
+                    device_vm: cfg!(nv_rs_vgx_device_vm),
+                })
+            );
+        } else {
+            assert_eq!(BuildProduct::current(), Err(UnresolvedBuildProduct));
+        }
     }
 
     #[test]
