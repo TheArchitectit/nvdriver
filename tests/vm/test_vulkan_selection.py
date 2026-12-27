@@ -125,6 +125,10 @@ class VulkanSelectionTests(unittest.TestCase):
     def test_empty_device_list(self):
         self.check_selection([], None, error="No Vulkan physical devices")
 
+    def test_early_vulkan_init_failures_close_library(self):
+        self.check_selection(["render"], None, error="fn_vkEnumerateInstanceVersion", FAIL_VERSION="1")
+        self.check_selection(["render"], None, error="fn_vkCreateInstance", FAIL_CREATE_INSTANCE="1")
+
     def test_find_mem_type_caps_at_32_entries(self):
         run = subprocess.run(
             [self.probe, "--check-find-mem-type"],

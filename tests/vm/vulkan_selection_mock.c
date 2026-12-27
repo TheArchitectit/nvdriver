@@ -66,6 +66,7 @@ int __wrap_close(int fd) {
 }
 
 static VkResult version(uint32_t *out) {
+    if (getenv("FAIL_VERSION")) return -1;
     *out = VK_API_VERSION_1_3;
     return VK_SUCCESS;
 }
@@ -78,6 +79,7 @@ static int g_dlcloses = 0;
 static VkResult create_instance(const VkInstanceCreateInfo *info, const void *alloc, VkInstance *inst) {
     (void)alloc;
     if (info->pApplicationInfo->apiVersion != VK_API_VERSION_1_3) abort();
+    if (getenv("FAIL_CREATE_INSTANCE")) return -1;
     g_inst_creates++;
     *inst = (VkInstance)1;
     return VK_SUCCESS;
@@ -203,6 +205,7 @@ void *__wrap_dlopen(const char *name, int flags) {
 
 int __wrap_dlclose(void *handle) {
     if (handle != (void *)1) abort();
+    if (g_inst_destroys != g_inst_creates) abort();
     g_dlcloses++;
     return 0;
 }

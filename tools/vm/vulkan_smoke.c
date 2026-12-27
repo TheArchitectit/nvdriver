@@ -1145,7 +1145,8 @@ static int fail_vulkan(void (*destroy_inst)(VkInstance, const void *), VkInstanc
 }
 
 #define VK_LOAD(name) do { fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); return fail_vulkan(NULL, NULL, lib); } } while (0)
-#define VK_CHECK(expr) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return 1; } } while (0)
+#define VK_CHECK_FAIL(expr, destroy_fn, inst, lib) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return fail_vulkan((destroy_fn), (inst), (lib)); } } while (0)
+#define VK_CHECK(expr) VK_CHECK_FAIL(expr, NULL, NULL, NULL)
 
 int main(int argc, char **argv) {
     struct drm_target_info drm_target = {0};
@@ -1263,13 +1264,7 @@ int main(int argc, char **argv) {
     VK_LOAD(vkCmdDispatch);
 
     uint32_t loader_ver = 0;
-    {
-        VkResult vr = fn_vkEnumerateInstanceVersion(&loader_ver);
-        if (vr != VK_SUCCESS) {
-            fprintf(stderr, "FAIL fn_vkEnumerateInstanceVersion(&loader_ver) -> %d\n", vr);
-            return fail_vulkan(NULL, NULL, lib);
-        }
-    }
+    VK_CHECK_FAIL(fn_vkEnumerateInstanceVersion(&loader_ver), NULL, NULL, lib);
     // The device must be Vulkan 1.4 (checked below); the loader only needs 1.3, which is what
     // Ubuntu 24.04 / Debian 13 ship (1.3.275). Ask the instance for what the loader offers.
     if (loader_ver < VK_API_VERSION_1_3) {
@@ -1288,23 +1283,12 @@ int main(int argc, char **argv) {
         .pApplicationInfo = &app,
     };
     VkInstance inst = NULL;
-    {
-        VkResult ir = fn_vkCreateInstance(&ici, NULL, &inst);
-        if (ir != VK_SUCCESS) {
-            fprintf(stderr, "FAIL fn_vkCreateInstance(&ici, NULL, &inst) -> %d\n", ir);
-            return fail_vulkan(NULL, NULL, lib);
-        }
-    }
+    VK_CHECK_FAIL(fn_vkCreateInstance(&ici, NULL, &inst), NULL, NULL, lib);
 
     uint32_t dev_count = 0;
     VkPhysicalDevice *pds = NULL;
-    {
-        VkResult er = enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds);
-        if (er != VK_SUCCESS) {
-            fprintf(stderr, "FAIL enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds) -> %d\n", er);
-            return fail_vulkan(fn_vkDestroyInstance, inst, lib);
-        }
-    }
+    VK_CHECK_FAIL(enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds),
+                  fn_vkDestroyInstance, inst, lib);
     if (dev_count == 0) {
         free(pds);
         fprintf(stderr, "No Vulkan physical devices found\n");
