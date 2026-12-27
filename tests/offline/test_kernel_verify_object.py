@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import selectors
 import signal
 import subprocess
 import sys
@@ -34,22 +35,76 @@ def _wait_leader_without_reap(pid: int, grace: float) -> bool:
         time.sleep(0.05)
 
 
-def _stop_group(proc: subprocess.Popen[str], grace: float = TERM_GRACE) -> None:
+def _stop_group(proc: subprocess.Popen[bytes], grace: float = TERM_GRACE) -> None:
     if proc.returncode is not None:
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    _wait_leader_without_reap(proc.pid, grace)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        pass
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        _wait_leader_without_reap(proc.pid, grace)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _decode_text(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _collect_unreaped(proc: subprocess.Popen[bytes], timeout: float) -> tuple[str, str]:
+    deadline = time.monotonic() + timeout
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    with selectors.DefaultSelector() as selector:
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(
+                    proc.args,
+                    timeout,
+                    output=_decode_text(b"".join(out_chunks)),
+                    stderr=_decode_text(b"".join(err_chunks)),
+                )
+            if selector.get_map():
+                for key, _ in selector.select(timeout=remaining):
+                    stream = key.fileobj
+                    try:
+                        chunk = os.read(stream.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        selector.unregister(stream)
+                        stream.close()
+                    elif key.data == "stdout":
+                        out_chunks.append(chunk)
+                    else:
+                        err_chunks.append(chunk)
+            else:
+                try:
+                    info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                except ChildProcessError:
+                    break
+                if info is not None:
+                    break
+                time.sleep(min(0.02, remaining))
+    proc.wait()
+    return _decode_text(b"".join(out_chunks)), _decode_text(b"".join(err_chunks))
 
 
 def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
@@ -57,11 +112,10 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = _collect_unreaped(proc, timeout)
     except BaseException:
         _stop_group(proc)
         raise
@@ -246,56 +300,67 @@ class VerifyObjectTests(unittest.TestCase):
                 f"signal.signal(signal.SIGTERM, lambda *_: os._exit(0)); "
                 f"time.sleep(60)"
             )
-            real_popen = subprocess.Popen
-            received_timeouts: list[float | None] = []
+            received_timeouts: list[float] = []
+            real_collect = _collect_unreaped
+            spawned_pgids: list[int] = []
 
-            def wait_ready_then_timeout(*args, **kwargs):
-                proc = real_popen(*args, **kwargs)
-                orig_comm = proc.communicate
+            def wait_ready_then_timeout(proc: subprocess.Popen[bytes], timeout: float) -> tuple[str, str]:
+                spawned_pgids.append(proc.pid)
+                received_timeouts.append(timeout)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if desc_pid_file.exists() and desc_pid_file.read_text(encoding="utf-8").strip():
+                        break
+                    time.sleep(0.02)
+                return real_collect(proc, 0.05)
 
-                def bounded_comm(input=None, timeout=None):
-                    received_timeouts.append(timeout)
-                    deadline = time.monotonic() + 5.0
-                    while time.monotonic() < deadline:
-                        if desc_pid_file.exists() and desc_pid_file.read_text(encoding="utf-8").strip():
-                            break
-                        time.sleep(0.02)
-                    proc.communicate = orig_comm
-                    return orig_comm(input=input, timeout=0.05)
+            desc_pid: int | None = None
+            try:
+                with mock.patch(f"{__name__}._collect_unreaped", side_effect=wait_ready_then_timeout):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        _run_verify([sys.executable, "-c", leader_code], timeout=10)
+                self.assertEqual(received_timeouts, [10])
+                desc_pid = int(desc_pid_file.read_text(encoding="utf-8").strip())
 
-                proc.communicate = bounded_comm
-                return proc
-
-            with mock.patch.object(subprocess, "Popen", side_effect=wait_ready_then_timeout):
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    _run_verify([sys.executable, "-c", leader_code], timeout=10)
-            self.assertEqual(received_timeouts, [10])
-            desc_pid = int(desc_pid_file.read_text(encoding="utf-8").strip())
-
-            def _is_running(pid: int) -> bool:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return False
-                try:
-                    stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-                except (FileNotFoundError, ProcessLookupError):
-                    return False
-                rparen = stat.rfind(")")
-                if rparen != -1:
-                    fields = stat[rparen + 2 :].split()
-                    if fields and fields[0] in ("Z", "X", "x"):
+                def _is_running(pid: int) -> bool:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
                         return False
-                return True
+                    try:
+                        stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    except (FileNotFoundError, ProcessLookupError):
+                        return False
+                    rparen = stat.rfind(")")
+                    if rparen != -1:
+                        fields = stat[rparen + 2 :].split()
+                        if fields and fields[0] in ("Z", "X", "x"):
+                            return False
+                    return True
 
-            deadline = time.monotonic() + 3.0
-            alive = True
-            while time.monotonic() < deadline:
-                if not _is_running(desc_pid):
-                    alive = False
-                    break
-                time.sleep(0.02)
-            self.assertFalse(alive, "descendant ignoring SIGTERM must be killed by SIGKILL")
+                deadline = time.monotonic() + 3.0
+                alive = True
+                while time.monotonic() < deadline:
+                    if not _is_running(desc_pid):
+                        alive = False
+                        break
+                    time.sleep(0.02)
+                self.assertFalse(alive, "descendant ignoring SIGTERM must be killed by SIGKILL")
+            finally:
+                if desc_pid is None and desc_pid_file.exists():
+                    text = desc_pid_file.read_text(encoding="utf-8").strip()
+                    if text.isdigit():
+                        desc_pid = int(text)
+                if desc_pid is not None:
+                    try:
+                        os.kill(desc_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                for pgid in spawned_pgids:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_live_built_artifacts_if_present(self) -> None:
         if not (MOD.DEFAULT_OBJ.is_file() and MOD.DEFAULT_MODULE.is_file()):
