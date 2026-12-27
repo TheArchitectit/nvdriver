@@ -293,6 +293,52 @@ mod tests {
         }
     }
 
+    struct VmGuard(SmallVm);
+
+    impl core::ops::Deref for VmGuard {
+        type Target = SmallVm;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl core::ops::DerefMut for VmGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl Drop for VmGuard {
+        fn drop(&mut self) {
+            if self.0.phase() == Ok(crate::small_vm::Phase::Frozen) {
+                // SAFETY: Host mock has no GPU hardware consumer; thaw before closing on unwind.
+                let _ = unsafe { self.0.thaw_after_gpu_quiescence() };
+            }
+            let _ = self.0.close();
+        }
+    }
+
+    struct MemGuard(FifoMemory);
+
+    impl core::ops::Deref for MemGuard {
+        type Target = FifoMemory;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl core::ops::DerefMut for MemGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl Drop for MemGuard {
+        fn drop(&mut self) {
+            let _ = self.0.close();
+        }
+    }
+
     #[test]
     fn initialize_validates_inputs_preserves_vm_words_and_commits_partial_policy_errors() {
         let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
@@ -300,7 +346,7 @@ mod tests {
         let gv_lease = gv100.lease();
         let other_lease = other.lease();
 
-        let mut vm = make_vm(&gv100);
+        let mut vm = VmGuard(make_vm(&gv100));
         let gpfifo_va = vm.gpu_va(Role::Gpfifo).unwrap();
 
         // Snapshot VM-owned instance words (0x200..0x210 and 0x21c) before any RAMFC write.
@@ -336,27 +382,9 @@ mod tests {
         );
         assert_eq!((policy.timeslice_calls, policy.ce_calls), (0, 0));
 
-        // Policy failure in resolve_copy_engine_runlist preserves partial RAMFC bytes while
-        // leaving 0xac's CE-valid bit clear and VM-owned words untouched.
-        policy.ce_runlist = Ok(NvStatus(0x56));
-        assert_eq!(
-            initialize(&mut vm, &gv_lease, base_params(gpfifo_va), &mut policy),
-            Err(Error::Policy(fifo::Error::Executed(NvStatus(0x56))))
-        );
-        assert_eq!((policy.timeslice_calls, policy.ce_calls), (1, 1));
-        let mut image = [0u8; 0x228];
-        vm.read_instance(0, &mut image).unwrap();
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x10), 0xface);
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0xe8), 7);
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0xac) & 0x20000, 0);
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x220), 0x2345_0000);
-        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x224), 0x0000_0001);
-        assert_eq!(&image[0x200..0x210], &vm_words_before[0..0x10]);
-        assert_eq!(&image[0x21c..0x220], &vm_words_before[0x1c..0x20]);
-
         // Successful initialize sets CE-valid bit at 0xac, preserves non-OK timeslice_status,
         // and keeps VM-owned words intact.
-        policy.ce_runlist = Ok(NvStatus::OK);
+        let mut image = [0u8; 0x228];
         assert_eq!(
             initialize(&mut vm, &gv_lease, base_params(gpfifo_va), &mut policy),
             Ok(fifo::RamfcCompletion {
@@ -364,12 +392,30 @@ mod tests {
                 flush_status: NvStatus::OK,
             })
         );
+        assert_eq!((policy.timeslice_calls, policy.ce_calls), (1, 1));
         vm.read_instance(0, &mut image).unwrap();
         assert_eq!(nv_rs_core::le::idx::u32(&image, 0xac) & 0x20000, 0x20000);
         assert_eq!(nv_rs_core::le::idx::u32(&image, 0x48), gpfifo_va as u32);
         assert_eq!(nv_rs_core::le::idx::u32(&image, 0xe4), 0x20);
         assert_eq!(nv_rs_core::le::idx::u32(&image, 0xfc), 3 << 8);
         assert_eq!(nv_rs_core::le::idx::u32(&image, 0x218) & 0x3f, 3);
+        assert_eq!(&image[0x200..0x210], &vm_words_before[0..0x10]);
+        assert_eq!(&image[0x21c..0x220], &vm_words_before[0x1c..0x20]);
+
+        // Policy failure in resolve_copy_engine_runlist preserves partial RAMFC bytes, clears
+        // the previously set 0xac CE-valid bit, and leaves VM-owned words untouched.
+        policy.ce_runlist = Ok(NvStatus(0x56));
+        assert_eq!(
+            initialize(&mut vm, &gv_lease, base_params(gpfifo_va), &mut policy),
+            Err(Error::Policy(fifo::Error::Executed(NvStatus(0x56))))
+        );
+        assert_eq!((policy.timeslice_calls, policy.ce_calls), (2, 2));
+        vm.read_instance(0, &mut image).unwrap();
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x10), 0xface);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0xe8), 7);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0xac) & 0x20000, 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x220), 0x2345_0000);
+        assert_eq!(nv_rs_core::le::idx::u32(&image, 0x224), 0x0000_0001);
         assert_eq!(&image[0x200..0x210], &vm_words_before[0..0x10]);
         assert_eq!(&image[0x21c..0x220], &vm_words_before[0x1c..0x20]);
 
@@ -393,17 +439,21 @@ mod tests {
         let gv_lease = gv100.lease();
         let other_lease = other.lease();
 
-        let mut vm = make_vm(&gv100);
+        let mut vm = VmGuard(make_vm(&gv100));
         // SAFETY: Test owns mock GV100 GPU lease and matching PCI handle.
-        let mut memory = match unsafe { FifoMemory::prepare(gv100.lease(), gv100.pci, 32) } {
-            Ok(mem) => mem,
-            Err(f) => panic!("FifoMemory::prepare failed: {:?}", f.error),
-        };
+        let mut memory = MemGuard(
+            match unsafe { FifoMemory::prepare(gv100.lease(), gv100.pci, 32) } {
+                Ok(mem) => mem,
+                Err(f) => panic!("FifoMemory::prepare failed: {:?}", f.error),
+            },
+        );
         // SAFETY: Test owns mock `other` GPU lease and matching PCI handle.
-        let mut other_mem = match unsafe { FifoMemory::prepare(other.lease(), other.pci, 32) } {
-            Ok(mem) => mem,
-            Err(f) => panic!("FifoMemory::prepare(other) failed: {:?}", f.error),
-        };
+        let mut other_mem = MemGuard(
+            match unsafe { FifoMemory::prepare(other.lease(), other.pci, 32) } {
+                Ok(mem) => mem,
+                Err(f) => panic!("FifoMemory::prepare(other) failed: {:?}", f.error),
+            },
+        );
 
         // Foreign GPU on VM or FifoMemory is rejected.
         assert_eq!(
