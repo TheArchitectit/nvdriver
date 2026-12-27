@@ -4,13 +4,16 @@ import fcntl
 import gzip
 import hashlib
 import json
+import locale
 import os
 from pathlib import Path
+import selectors
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -20,15 +23,142 @@ SUBPROCESS_TIMEOUT = 30
 TERM_GRACE = 5
 
 
+def _decode_stream(data, *, text_mode, encoding, errors):
+    if data is None or not text_mode:
+        return data
+    decoded = data.decode(encoding or locale.getpreferredencoding(False), errors or "strict")
+    return decoded.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _communicate_without_reap(proc, input_data, timeout, *, text_mode, encoding, errors):
+    """Drive stdin/stdout/stderr and wait for exit without reaping proc before callers can stop its group."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    out_chunks = [] if proc.stdout is not None else None
+    err_chunks = [] if proc.stderr is not None else None
+
+    if input_data is not None and isinstance(input_data, str):
+        input_bytes = input_data.encode(encoding or locale.getpreferredencoding(False), errors or "strict")
+    else:
+        input_bytes = input_data
+    stdin_offset = 0
+
+    with selectors.DefaultSelector() as selector:
+        if proc.stdin is not None:
+            if not input_bytes:
+                proc.stdin.close()
+            else:
+                os.set_blocking(proc.stdin.fileno(), False)
+                selector.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    out = _decode_stream(
+                        b"".join(out_chunks) if out_chunks is not None else None,
+                        text_mode=text_mode,
+                        encoding=encoding,
+                        errors=errors,
+                    )
+                    err = _decode_stream(
+                        b"".join(err_chunks) if err_chunks is not None else None,
+                        text_mode=text_mode,
+                        encoding=encoding,
+                        errors=errors,
+                    )
+                    raise subprocess.TimeoutExpired(proc.args, timeout, output=out, stderr=err)
+            else:
+                remaining = None
+
+            if selector.get_map():
+                events = selector.select(timeout=remaining)
+                for key, _mask in events:
+                    kind = key.data
+                    stream = key.fileobj
+                    if kind == "stdin":
+                        try:
+                            written = os.write(stream.fileno(), memoryview(input_bytes)[stdin_offset:])
+                        except BlockingIOError:
+                            continue
+                        except (BrokenPipeError, OSError):
+                            selector.unregister(stream)
+                            stream.close()
+                            continue
+                        stdin_offset += written
+                        if stdin_offset >= len(input_bytes):
+                            selector.unregister(stream)
+                            stream.close()
+                    else:
+                        try:
+                            chunk = os.read(stream.fileno(), 65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
+                        if not chunk:
+                            selector.unregister(stream)
+                            stream.close()
+                        elif kind == "stdout":
+                            out_chunks.append(chunk)
+                        else:
+                            err_chunks.append(chunk)
+            else:
+                try:
+                    info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                except ChildProcessError:
+                    break
+                if info is not None:
+                    break
+                wait_slice = 0.02 if remaining is None else min(0.02, remaining)
+                if wait_slice > 0:
+                    time.sleep(wait_slice)
+
+    proc.wait()
+    out = _decode_stream(
+        b"".join(out_chunks) if out_chunks is not None else None,
+        text_mode=text_mode,
+        encoding=encoding,
+        errors=errors,
+    )
+    err = _decode_stream(
+        b"".join(err_chunks) if err_chunks is not None else None,
+        text_mode=text_mode,
+        encoding=encoding,
+        errors=errors,
+    )
+    return out, err
+
+
 def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_output=False, **kwargs):
     """subprocess.run in a new process group; a timeout or an interrupt stops the whole group, not only its leader."""
+    text_mode = bool(
+        kwargs.pop("text", False)
+        or kwargs.pop("universal_newlines", False)
+        or kwargs.get("encoding") is not None
+        or kwargs.get("errors") is not None
+    )
+    encoding = kwargs.pop("encoding", None)
+    errors = kwargs.pop("errors", None)
     if input is not None:
         kwargs["stdin"] = subprocess.PIPE
     if capture_output:
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
     proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
     try:
-        out, err = proc.communicate(input, timeout=timeout)
+        out, err = _communicate_without_reap(
+            proc,
+            input,
+            timeout,
+            text_mode=text_mode,
+            encoding=encoding,
+            errors=errors,
+        )
     except BaseException:
         stop_group(proc)
         raise
@@ -130,7 +260,7 @@ class ArchiveBuildTests(unittest.TestCase):
     def _assert_pid_stopped(self, child):
         for _ in range(100):
             try:  # a killed orphan may stay a zombie until it is reaped: that is stopped too
-                if Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                if Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X", "x"):
                     return
             except (FileNotFoundError, ProcessLookupError):
                 return
@@ -174,6 +304,54 @@ class ArchiveBuildTests(unittest.TestCase):
                 timeout=1,
             )
         self._assert_pid_stopped(int(pid_file.read_text()))
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_interrupt_after_leader_exit_kills_pipe_holding_child(self):
+        leader_file = self.root / "leader.pid"
+        child_file = self.root / "interrupt_pipe_child.pid"
+        stop_watcher = threading.Event()
+        sent_sigint = threading.Event()
+
+        def send_interrupt_once_leader_is_zombie():
+            deadline = time.monotonic() + 5.0
+            while not stop_watcher.is_set() and time.monotonic() < deadline:
+                if leader_file.exists() and child_file.exists():
+                    leader_text = leader_file.read_text().strip()
+                    child_text = child_file.read_text().strip()
+                    if leader_text.isdigit() and child_text.isdigit():
+                        try:
+                            state = (
+                                Path(f"/proc/{leader_text}/stat")
+                                .read_text()
+                                .rsplit(")", 1)[1]
+                                .split()[0]
+                            )
+                        except (FileNotFoundError, ProcessLookupError):
+                            state = ""
+                        if state in ("Z", "X", "x"):
+                            sent_sigint.set()
+                            os.kill(os.getpid(), signal.SIGINT)
+                            return
+                time.sleep(0.02)
+
+        watcher = threading.Thread(target=send_interrupt_once_leader_is_zombie, daemon=True)
+        watcher.start()
+        try:
+            with mock.patch(f"{__name__}.TERM_GRACE", 0.5), self.assertRaises(KeyboardInterrupt):
+                run(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        f"(trap '' TERM; exec sleep 60) & echo $! > '{child_file}'; echo $$ > '{leader_file}'",
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
+        finally:
+            stop_watcher.set()
+            watcher.join(timeout=2)
+        self.assertTrue(sent_sigint.is_set(), "leader did not become a zombie before timeout")
+        self._assert_pid_stopped(int(child_file.read_text()))
 
     def test_stop_group_never_signals_after_reap_and_bounds_waits(self):
         already_reaped = mock.Mock()
