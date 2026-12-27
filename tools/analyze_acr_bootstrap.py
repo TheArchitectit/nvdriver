@@ -29,6 +29,7 @@ container_contents, original_code (verified_in_disassembly / pseudocode_reading)
 existing_rust, external_knowledge and inference.  Nothing here touches a GPU.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -726,12 +727,13 @@ def main():
     arguments = parser.parse_args()
 
     if arguments.extract_from:
-        arguments.extract.parent.mkdir(parents=True, exist_ok=True)
-        if arguments.extract_from == "-":
-            print("extract:", extract(sys.stdin, arguments.extract))
-        else:
-            with open(arguments.extract_from) as source:
-                print("extract:", extract(source, arguments.extract))
+        with (
+            contextlib.nullcontext(sys.stdin)
+            if arguments.extract_from == "-"
+            else open(arguments.extract_from)
+        ) as source:
+            arguments.extract.parent.mkdir(parents=True, exist_ok=True)
+            print("extract:", extract(source, arguments.extract))
         return
 
     problems = []
