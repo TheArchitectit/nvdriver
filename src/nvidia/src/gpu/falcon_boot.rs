@@ -338,10 +338,12 @@ mod tests {
         }
 
         fn push(&mut self, event: Event) {
-            if self.event_count < self.events.len() {
-                self.events[self.event_count] = Some(event);
-                self.event_count += 1;
-            }
+            assert!(
+                self.event_count < self.events.len(),
+                "MockBootIo event buffer overflow"
+            );
+            self.events[self.event_count] = Some(event);
+            self.event_count += 1;
         }
 
         fn events(&self) -> &[Option<Event>] {
@@ -359,10 +361,7 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            // Skip recording bulk IMEM data word writes to keep event log compact.
-            if offset != 0x184 {
-                self.push(Event::Write32(offset, value));
-            }
+            self.push(Event::Write32(offset, value));
             Ok(())
         }
     }
@@ -529,7 +528,7 @@ mod tests {
         );
         assert_eq!(boot.io().events(), &[]);
 
-        // Zero size or size > code.len() -> Bootloader(Bounds)
+        // Zero size or size > code.len() -> Bootloader(Bounds), no hardware writes, quarantined
         let mut bl = MockBootloader::valid(2, 256);
         idx::put_u32(&mut bl.metadata, 12, 0);
         let mut boot = Bootstrap::new(MockBootIo::new(bl));
@@ -537,6 +536,10 @@ mod tests {
             boot.launch(&mut desc, &0, 64),
             Err(Error::Bootloader(falcon_imem::Error::Bounds))
         );
+        assert_eq!(boot.phase(), Phase::Failed);
+        assert_eq!(boot.io().events(), &[]);
+        assert_eq!(boot.launch(&mut desc, &0, 64), Err(Error::Quarantined));
+
         let mut bl = MockBootloader::valid(2, 256);
         bl.code_len = 128;
         let mut boot = Bootstrap::new(MockBootIo::new(bl));
@@ -544,6 +547,9 @@ mod tests {
             boot.launch(&mut desc, &0, 64),
             Err(Error::Bootloader(falcon_imem::Error::Bounds))
         );
+        assert_eq!(boot.phase(), Phase::Failed);
+        assert_eq!(boot.io().events(), &[]);
+        assert_eq!(boot.launch(&mut desc, &0, 64), Err(Error::Quarantined));
 
         // Over max_words budget -> Bootloader(Budget)
         let mut boot = Bootstrap::new(MockBootIo::new(MockBootloader::valid(2, 256)));
@@ -556,7 +562,9 @@ mod tests {
 
     #[test]
     fn launch_virtual_dma_executes_exact_sequence_and_restores_saved_state() {
-        let mut io = MockBootIo::new(MockBootloader::valid(5, 256));
+        let bl = MockBootloader::valid(5, 256);
+        let expected_code = bl.code;
+        let mut io = MockBootIo::new(bl);
         io.dmem_status = NvStatus(0x11);
         let mut boot = Bootstrap::new(io);
         let mut desc = [0u8; 0x54];
@@ -586,7 +594,7 @@ mod tests {
         assert_eq!(idx::u64(&desc, 0x40), 0x0000_0001_2345_6200);
         assert_eq!(boot.io().captured_dmem, desc);
 
-        let expected = [
+        let prefix = [
             Some(Event::GateClock),
             Some(Event::ResetHold(true)),
             Some(Event::ResetHold(false)),
@@ -599,13 +607,26 @@ mod tests {
             // IMEM load control (dest = (16 - 1) * 256 = 0x0f00) + tag 5
             Some(Event::Write32(0x180, 0x0100_0f00)),
             Some(Event::Write32(0x188, 5)),
+        ];
+        let suffix = [
             Some(Event::Write32(0x40, 0xfe)),
             Some(Event::Write32(0x104, 5 << 8)),
             Some(Event::Start),
             Some(Event::WaitFinish),
             Some(Event::Write32(4, 0x1357_2468)),
         ];
-        assert_eq!(boot.io().events(), &expected);
+        let events = boot.io().events();
+        assert_eq!(events.len(), prefix.len() + 64 + suffix.len());
+        assert_eq!(&events[..prefix.len()], &prefix);
+        for word_idx in 0..64 {
+            let expected_word = idx::u32(&expected_code, word_idx * 4);
+            assert_eq!(
+                events[prefix.len() + word_idx],
+                Some(Event::Write32(0x184, expected_word)),
+                "IMEM payload word {word_idx} mismatch"
+            );
+        }
+        assert_eq!(&events[prefix.len() + 64..], &suffix);
         assert_eq!(boot.launch(&mut desc, &9, 64), Err(Error::Quarantined));
     }
 
