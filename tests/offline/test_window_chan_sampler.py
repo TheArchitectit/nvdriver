@@ -7,11 +7,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools" / "vm" / "window_chan_sampler.c"
+sys.path.insert(0, str(ROOT / "tests" / "vm"))
+from cc_helper import cc_cmd  # noqa: E402
+
+CC_CMD = cc_cmd()
 
 MOCK_C = r"""
 #define _GNU_SOURCE
@@ -37,11 +42,13 @@ static int g_munmaps = 0;
 static int g_opens = 0;
 static int g_closes = 0;
 static int g_tick = 0;
+static char g_opened_path[128] = "";
 
 extern int __real_open(const char *path, int flags, ...);
 int __wrap_open(const char *path, int flags, ...) {
     if (path && strncmp(path, "/sys/bus/pci/devices/", 21) == 0) {
         g_opens++;
+        snprintf(g_opened_path, sizeof(g_opened_path), "%s", path);
         g_bar_fd = 900;
         return g_bar_fd;
     }
@@ -136,6 +143,9 @@ __attribute__((destructor))
 static void dump_counters(void) {
     fprintf(stderr, "MOCK_SAMPLER opens=%d closes=%d mmaps=%d munmaps=%d\n",
             g_opens, g_closes, g_mmaps, g_munmaps);
+    if (g_opened_path[0]) {
+        fprintf(stderr, "MOCK_PATH %s\n", g_opened_path);
+    }
 }
 """
 
@@ -144,10 +154,9 @@ def _build_sampler(tmpdir: Path) -> Path:
     mock_c = tmpdir / "mock.c"
     exe = tmpdir / "window_chan_sampler"
     mock_c.write_text(MOCK_C, encoding="utf-8")
-    cc = os.environ.get("CC", "cc")
     subprocess.run(
         [
-            cc,
+            *CC_CMD,
             "-O2",
             "-Wall",
             "-Wextra",
@@ -170,7 +179,7 @@ def _build_sampler(tmpdir: Path) -> Path:
     return exe
 
 
-@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+@unittest.skipUnless(bool(CC_CMD) and shutil.which(CC_CMD[0]) is not None, "needs a C compiler")
 class WindowChanSamplerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -198,12 +207,13 @@ class WindowChanSamplerTests(unittest.TestCase):
         self.fail(f"missing MOCK_SAMPLER in stderr: {stderr!r}")
 
     def test_samples_window_changes_and_unmaps_bar(self) -> None:
-        res = self._run("0000:01:00.0", "1")
+        res = self._run("0000:B3:00.0", "1")
         self.assertEqual(res.returncode, 0, res.stderr)
         lines = res.stdout.splitlines()
         self.assertIn("100000003000 0 00000010 00000008", lines)
         self.assertIn("100000005000 2 00000020 00000020", lines)
         self.assertIn("100000060000 0 00000010 00000010", lines)
+        self.assertIn("MOCK_PATH /sys/bus/pci/devices/0000:b3:00.0/resource0", res.stderr.splitlines())
         c = self._counters(res.stderr)
         self.assertEqual(c["opens"], 1)
         self.assertEqual(c["closes"], 1)

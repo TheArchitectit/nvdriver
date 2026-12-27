@@ -18,23 +18,28 @@
 #define BAR_MAP_BYTES 0x700000UL
 #define WINS 4
 
-static int valid_bdf(const char *s)
+static int normalize_bdf(const char *s, char out[13])
 {
 	size_t i;
 
 	if (!s || strlen(s) != 12 || s[4] != ':' || s[7] != ':' || s[10] != '.')
 		return 0;
 	for (i = 0; i < 12; i++) {
-		if (i == 4 || i == 7 || i == 10)
+		if (i == 4 || i == 7 || i == 10) {
+			out[i] = s[i];
 			continue;
+		}
 		if (!isxdigit((unsigned char)s[i]))
 			return 0;
+		out[i] = (char)tolower((unsigned char)s[i]);
 	}
-	return (s[8] == '0' || s[8] == '1') && s[11] >= '0' && s[11] <= '7';
+	out[12] = '\0';
+	return (out[8] == '0' || out[8] == '1') && out[11] >= '0' && out[11] <= '7';
 }
 
 int main(int argc, char **argv)
 {
+	char bdf[13];
 	char path[128];
 	struct timespec t0, t;
 	uint32_t last[WINS][2];
@@ -47,11 +52,11 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: %s <bdf> <seconds>\n", argv[0]);
 		return 2;
 	}
-	if (!valid_bdf(argv[1])) {
+	if (!normalize_bdf(argv[1], bdf)) {
 		fprintf(stderr, "bad bdf: %s\n", argv[1]);
 		return 2;
 	}
-	n = snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0", argv[1]);
+	n = snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0", bdf);
 	if (n < 0 || (size_t)n >= sizeof(path)) {
 		fprintf(stderr, "bdf path too long: %s\n", argv[1]);
 		return 2;
