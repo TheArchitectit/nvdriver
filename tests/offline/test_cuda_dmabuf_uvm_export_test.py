@@ -39,6 +39,11 @@ static int env_int(const char *name) {
     return (v && *v) ? atoi(v) : 0;
 }
 
+static size_t env_size(const char *name) {
+    const char *v = getenv(name);
+    return (v && *v) ? (size_t)strtoull(v, NULL, 10) : 0;
+}
+
 static int g_uvm_fd = -1;
 static int g_rm_fd = -1;
 static int g_mem_allocs = 0, g_mem_frees = 0;
@@ -46,6 +51,8 @@ static int g_ctx_creates = 0, g_ctx_destroys = 0;
 static int g_vmm_creates = 0, g_vmm_releases = 0;
 static int g_vmm_reserves = 0, g_vmm_frees = 0;
 static int g_vmm_maps = 0, g_vmm_unmaps = 0;
+static int g_dmabuf_opens = 0, g_dmabuf_closes = 0;
+static int g_dmabuf_mmaps = 0, g_dmabuf_munmaps = 0;
 
 typedef struct {
     uint8_t *buf;
@@ -190,6 +197,7 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
                 g_dmabufs[i].off = off;
                 g_dmabufs[i].len = (size_t)p->size;
                 b->refcnt++;
+                g_dmabuf_opens++;
                 p->fd = dfd;
                 p->status = 0;
                 return 0;
@@ -221,6 +229,11 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
             errno = EINVAL;
             return MAP_FAILED;
         }
+        if (d->backing->is_vmm && env_int("FAIL_VMM_MMAP")) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        g_dmabuf_mmaps++;
         return d->backing->buf + d->off;
     }
     return __real_mmap(addr, len, prot, flags, fd, off);
@@ -231,6 +244,7 @@ int __wrap_munmap(void *addr, size_t len) {
     for (int i = 0; i < g_n_backings; i++) {
         if (g_backings[i].buf && addr >= (void *)g_backings[i].buf &&
             addr < (void *)(g_backings[i].buf + g_backings[i].size)) {
+            g_dmabuf_munmaps++;
             return 0;
         }
     }
@@ -243,9 +257,20 @@ int __wrap_close(int fd) {
     DmabufFd *d = find_dmabuf(fd);
     if (d) {
         d->active = 0;
+        g_dmabuf_closes++;
         backing_put(d->backing);
     }
     return __real_close(fd);
+}
+
+extern void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size) {
+    size_t fail_sz = env_size("FAIL_MALLOC_SIZE");
+    if (fail_sz && size == fail_sz) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_malloc(size);
 }
 
 CUresult cuInit(unsigned int flags) {
@@ -356,10 +381,11 @@ CUresult cuMemAddressFree(CUdeviceptr va, size_t size) {
 __attribute__((destructor))
 static void dump_counters(void) {
     fprintf(stderr,
-            "STUB_COUNTERS mem=%d/%d ctx=%d/%d vmm_h=%d/%d vmm_va=%d/%d vmm_map=%d/%d\n",
+            "STUB_COUNTERS mem=%d/%d ctx=%d/%d vmm_h=%d/%d vmm_va=%d/%d vmm_map=%d/%d dmabuf_fd=%d/%d dmabuf_map=%d/%d\n",
             g_mem_allocs, g_mem_frees, g_ctx_creates, g_ctx_destroys,
             g_vmm_creates, g_vmm_releases, g_vmm_reserves, g_vmm_frees,
-            g_vmm_maps, g_vmm_unmaps);
+            g_vmm_maps, g_vmm_unmaps, g_dmabuf_opens, g_dmabuf_closes,
+            g_dmabuf_mmaps, g_dmabuf_munmaps);
 }
 """
 
@@ -389,6 +415,7 @@ def _build_probe(tmpdir: Path) -> Path:
             "-Wl,--wrap=mprotect",
             "-Wl,--wrap=lseek",
             "-Wl,--wrap=close",
+            "-Wl,--wrap=malloc",
             str(SOURCE),
             str(stub),
             "-ldl",
@@ -438,6 +465,8 @@ class CudaDmabufUvmExportTests(unittest.TestCase):
         self.assertIn("RESULT: PASS (0 failed)", res.stdout)
         f = self._assert_balanced(res.stderr)
         self.assertEqual(f["vmm_h"], "2/2")
+        self.assertEqual(f["dmabuf_fd"], "4/4")
+        self.assertEqual(f["dmabuf_map"], "3/3")
 
     def test_early_export_failure_still_frees_cuda_mem_and_ctx(self) -> None:
         res = self._run({"FAIL_EXPORT_ALL": "1"})
@@ -461,6 +490,30 @@ class CudaDmabufUvmExportTests(unittest.TestCase):
         self.assertEqual(f["vmm_h"], "1/1")
         self.assertEqual(f["vmm_va"], "1/1")
         self.assertEqual(f["vmm_map"], "1/1")
+        self.assertEqual(f["dmabuf_fd"], "3/3")
+        self.assertEqual(f["dmabuf_map"], "2/2")
+
+    def test_step7_vmm_mmap_failure_closes_exported_fd_and_releases_vmm(self) -> None:
+        res = self._run({"FAIL_VMM_MMAP": "1"})
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("FAIL: mmap of a cuMemMap export", res.stdout)
+        f = self._assert_balanced(res.stderr)
+        self.assertEqual(f["vmm_h"], "1/1")
+        self.assertEqual(f["vmm_va"], "1/1")
+        self.assertEqual(f["vmm_map"], "1/1")
+        self.assertEqual(f["dmabuf_fd"], "4/4")
+        self.assertEqual(f["dmabuf_map"], "2/2")
+
+    def test_step7_vmm_malloc_failure_unmaps_closes_exported_fd_and_releases_vmm(self) -> None:
+        res = self._run({"FAIL_MALLOC_SIZE": str(1024 * 1024)})
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("FAIL: mmap of a cuMemMap export", res.stdout)
+        f = self._assert_balanced(res.stderr)
+        self.assertEqual(f["vmm_h"], "1/1")
+        self.assertEqual(f["vmm_va"], "1/1")
+        self.assertEqual(f["vmm_map"], "1/1")
+        self.assertEqual(f["dmabuf_fd"], "4/4")
+        self.assertEqual(f["dmabuf_map"], "3/3")
 
     def test_mprotect_failure_fails_lost_reply_subtest(self) -> None:
         res = self._run({"FAIL_MPROTECT": "1"})
