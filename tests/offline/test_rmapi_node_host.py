@@ -279,18 +279,16 @@ MOCK_HEADERS: dict[str, str] = {
             return 0;
         }
         static inline int kstrtoint(const char *s, unsigned int base, int *res) {
-            char *end = NULL;
-            long v = strtol(s, &end, (int)base);
-            if (end == s) return -EINVAL;
-            *res = (int)v;
-            return 0;
+            s32 v = 0;
+            int rc = kstrtos32(s, base, &v);
+            if (rc == 0) *res = (int)v;
+            return rc;
         }
         static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res) {
-            char *end = NULL;
-            unsigned long v = strtoul(s, &end, (int)base);
-            if (end == s) return -EINVAL;
-            *res = (unsigned int)v;
-            return 0;
+            u32 v = 0;
+            int rc = kstrtou32(s, base, &v);
+            if (rc == 0) *res = (unsigned int)v;
+            return rc;
         }
         static inline int kstrtoul(const char *s, unsigned int base, unsigned long *res) {
             char *end = NULL;
@@ -696,6 +694,7 @@ MOCK_HEADERS: dict[str, str] = {
         struct proc_dir_entry {
             char name[64];
             void *data;
+            int (*show)(struct seq_file *, void *);
             int live;
             struct proc_dir_entry *parent;
             struct list_head children;
@@ -1073,12 +1072,28 @@ MOCK_HEADERS: dict[str, str] = {
             u32 last_drm_master_pid;
             int rc_recover_fault_calls;
             int rc_recover_pgraph_calls;
+            u64 rc_recover_pgraph_inst_ptrs[8];
             int rc_abandon_pgraph_calls;
             bool rc_pgraph_retry_ret;
             bool rc_pgraph_stale_ret;
             int reg_ext_user_pages_calls;
             int uvm_reclaim_calls;
             int uvm_drain_calls;
+            int uvm_retire_pci_dma_calls;
+            struct device *last_uvm_retire_dev;
+            int uvm_unmap_gpu_dev_calls;
+            struct device *last_uvm_unmap_dev;
+            int dma_map_page_calls;
+            int dma_unmap_page_calls;
+            struct device *last_dma_unmap_dev;
+            int dma_map_sgtable_calls;
+            int dma_unmap_sgtable_calls;
+            bool idle_pstate_enabled;
+            u8 laptop_tgp_allow_override;
+            u32 laptop_tgp_gen;
+            u32 laptop_tgp_target_mw;
+            struct proc_dir_entry *proc_entries[64];
+            int proc_entry_count;
             u32 attach_reg_count;
             bool needs_attach_regs;
             int prepare_ret;
@@ -1118,6 +1133,9 @@ MOCK_HEADERS: dict[str, str] = {
 
         void mock_rmapi_reset(void);
         void mock_rmapi_assert_clean(void);
+        int mock_pending_work_count(void);
+        void mock_flush_pending_works(void);
+        bool mock_render_proc(const char *name, struct seq_file *seq);
 
         /* Kernel mock function declarations */
         void mutex_lock(struct mutex *m);
@@ -1442,8 +1460,28 @@ MOCK_SUPPORT_C = textwrap.dedent(
     static int g_pending_dwork_count = 0;
     static struct class g_devnode_class = { .name = "nvidia-rs-compat" };
 
-    static void drain_pending_works(void) {
-        if (!M.run_work_inline || M.active_spinlocks > 0 || M.active_mutex_locks > 0)
+    struct mock_alloc_slot {
+        bool used;
+        bool freed;
+        u64 token;
+        void *ptr;
+        u64 refs;
+        u64 charge;
+    };
+    struct mock_dma_slot {
+        bool used;
+        void *alloc_ptr;
+        u32 gpu_id;
+        void *dev_ptr;
+        void *dm_ptr;
+        bool needs_sync;
+    };
+    static struct mock_alloc_slot g_alloc_slots[16];
+    static struct mock_dma_slot g_dma_slots[16];
+    static u64 g_next_alloc_tok = 1;
+
+    static void drain_pending_works_force(bool force) {
+        if ((!force && !M.run_work_inline) || M.active_spinlocks > 0 || M.active_mutex_locks > 0)
             return;
         while (g_pending_work_count > 0) {
             struct work_struct *w = g_pending_works[0];
@@ -1455,10 +1493,32 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
     }
 
+    static void drain_pending_works(void) { drain_pending_works_force(false); }
+    int mock_pending_work_count(void) { return g_pending_work_count; }
+    void mock_flush_pending_works(void) {
+        assert(M.active_spinlocks == 0 && M.active_mutex_locks == 0);
+        drain_pending_works_force(true);
+    }
+
+    bool mock_render_proc(const char *name, struct seq_file *seq) {
+        memset(seq, 0, sizeof(*seq));
+        for (int i = 0; i < M.proc_entry_count; i++) {
+            struct proc_dir_entry *de = M.proc_entries[i];
+            if (de && de->live && de->show && strcmp(de->name, name) == 0) {
+                seq->private = de->data;
+                return de->show(seq, NULL) == 0;
+            }
+        }
+        return false;
+    }
+
     void mock_rmapi_reset(void)
     {
         memset(&M, 0, sizeof(M));
         memset(&screen_info, 0, sizeof(screen_info));
+        memset(g_alloc_slots, 0, sizeof(g_alloc_slots));
+        memset(g_dma_slots, 0, sizeof(g_dma_slots));
+        g_next_alloc_tok = 1;
         M.jiffies_val = 1000;
         M.this_mod.mkobj.kobj.parent = &M.modules_root_kobj;
         snprintf(M.current_task.comm, sizeof(M.current_task.comm), "rmapi_test");
@@ -1504,6 +1564,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.total_pid_refs == 0);
         assert(M.active_iomaps == 0);
         assert(M.active_proc_entries == 0);
+        assert(M.proc_entry_count == 0);
         assert(M.active_cdevs == 0);
         assert(M.active_misc_devs == 0);
         assert(M.active_shrinkers == 0);
@@ -1513,6 +1574,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(atomic64_read(&M.current_mm.pinned_vm) == 0);
         assert(g_pending_work_count == 0);
         assert(g_pending_dwork_count == 0);
+        for (int i = 0; i < 16; i++) {
+            assert(!g_alloc_slots[i].used);
+            assert(!g_dma_slots[i].used);
+        }
     }
 
     /* ---- Locks ---- */
@@ -1674,17 +1739,17 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool queue_work(struct workqueue_struct *wq, struct work_struct *work) {
         (void)wq;
         M.last_queued_work = work;
-        if (M.run_work_inline && work && work->func) {
-            if (M.active_spinlocks > 0 || M.active_mutex_locks > 0) {
-                for (int i = 0; i < g_pending_work_count; i++)
-                    if (g_pending_works[i] == work) return false;
-                assert(g_pending_work_count < 32);
-                g_pending_works[g_pending_work_count++] = work;
-                return true;
-            }
-            work->func(work);
-            drain_pending_works();
+        if (!work || !work->func)
+            return false;
+        if (!M.run_work_inline || M.active_spinlocks > 0 || M.active_mutex_locks > 0) {
+            for (int i = 0; i < g_pending_work_count; i++)
+                if (g_pending_works[i] == work) return false;
+            assert(g_pending_work_count < 32);
+            g_pending_works[g_pending_work_count++] = work;
+            return true;
         }
+        work->func(work);
+        drain_pending_works();
         return true;
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
@@ -1710,8 +1775,18 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return queue_delayed_work(system_wq, dwork, delay);
     }
     bool cancel_work_sync(struct work_struct *work) {
+        bool found = false;
+        for (int i = 0; i < g_pending_work_count; i++) {
+            if (g_pending_works[i] == work) {
+                for (int j = i + 1; j < g_pending_work_count; j++)
+                    g_pending_works[j - 1] = g_pending_works[j];
+                g_pending_work_count--;
+                found = true;
+                break;
+            }
+        }
         if (M.last_queued_work == work) M.last_queued_work = NULL;
-        return false;
+        return found;
     }
     bool cancel_delayed_work(struct delayed_work *dwork) {
         bool found = false;
@@ -1839,10 +1914,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (sgt && sgt->sgl) { kfree(sgt->sgl); sgt->sgl = NULL; }
     }
     int dma_map_sgtable(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir, unsigned long attrs) {
-        (void)dev; (void)sgt; (void)dir; (void)attrs; return 0;
+        (void)dev; (void)sgt; (void)dir; (void)attrs;
+        M.dma_map_sgtable_calls++;
+        return 0;
     }
     void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir, unsigned long attrs) {
-        (void)dev; (void)sgt; (void)dir; (void)attrs;
+        (void)sgt; (void)dir; (void)attrs;
+        M.dma_unmap_sgtable_calls++;
+        M.last_dma_unmap_dev = dev;
     }
     void dma_sync_sgtable_for_device(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir) {
         (void)dev; (void)sgt; (void)dir;
@@ -1858,6 +1937,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir) {
         (void)dev; (void)size; (void)dir;
+        M.dma_map_page_calls++;
         return (page->pfn << PAGE_SHIFT) + offset;
     }
     dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page, size_t offset, size_t size,
@@ -1866,11 +1946,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return dma_map_page(dev, page, offset, size, dir);
     }
     void dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
-        (void)dev; (void)addr; (void)size; (void)dir;
+        (void)addr; (void)size; (void)dir;
+        M.dma_unmap_page_calls++;
+        M.last_dma_unmap_dev = dev;
     }
     void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size,
                               enum dma_data_direction dir, unsigned long attrs) {
-        (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+        (void)attrs;
+        dma_unmap_page(dev, addr, size, dir);
     }
     int dma_mapping_error(struct device *dev, dma_addr_t dma_addr) { (void)dev; return dma_addr == 0; }
     void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp) {
@@ -1922,6 +2005,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (parent)
             list_add_tail(&de->sibling, &parent->children);
         M.active_proc_entries++;
+        assert(M.proc_entry_count < 64);
+        M.proc_entries[M.proc_entry_count++] = de;
         return de;
     }
     struct proc_dir_entry *proc_mkdir_mode(const char *name, umode_t mode, struct proc_dir_entry *parent) {
@@ -1944,7 +2029,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     struct proc_dir_entry *proc_create_single_data(const char *name, umode_t mode, struct proc_dir_entry *parent,
                                                    int (*show)(struct seq_file *, void *), void *data) {
-        (void)show; return proc_create_data(name, mode, parent, NULL, data);
+        struct proc_dir_entry *de = proc_create_data(name, mode, parent, NULL, data);
+        de->show = show;
+        return de;
     }
     void proc_remove(struct proc_dir_entry *de) {
         if (!de) return;
@@ -1956,6 +2043,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(de->live == 1 && M.active_proc_entries > 0);
         de->live = 0;
         M.active_proc_entries--;
+        for (int i = 0; i < M.proc_entry_count; i++) {
+            if (M.proc_entries[i] == de) {
+                M.proc_entries[i] = M.proc_entries[--M.proc_entry_count];
+                break;
+            }
+        }
         kfree(de);
     }
     void remove_proc_subtree(const char *name, struct proc_dir_entry *parent) { (void)name; (void)parent; }
@@ -2190,12 +2283,16 @@ MOCK_SUPPORT_C = textwrap.dedent(
     u32 nv_rs_gpc_clk_max_mhz(void) { return 0; }
     bool nv_rs_disable_ecc(void) { return false; }
     bool nv_rs_unpriv_profiling(void) { return false; }
-    bool nv_rs_idle_pstate(void) { return false; }
+    bool nv_rs_idle_pstate(void) { return M.idle_pstate_enabled; }
     u32 nv_rs_idle_pstate_delay_s(void) { return 0; }
     u32 nv_rs_idle_pstate_gpc_khz(void) { return 0; }
     bool nv_rs_nvlink_enabled(void) { return false; }
     void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out) {
-        if (out) memset(out, 0, sizeof(*out));
+        if (!out) return;
+        memset(out, 0, sizeof(*out));
+        out->allow_override = M.laptop_tgp_allow_override;
+        out->gen = M.laptop_tgp_gen;
+        out->target_mw = M.laptop_tgp_target_mw;
     }
 
     int nv_rs_procfs_params_show(struct seq_file *m, void *v) { (void)m; (void)v; return 0; }
@@ -2206,18 +2303,35 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool nv_rs_uvm_gpu_in_use(u32 gpu_id) { (void)gpu_id; return false; }
     void nv_rs_uvm_vid_area_ending(u32 gpu_id) { (void)gpu_id; }
     void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id) { (void)gpu_id; }
-    void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
-    void nv_rs_uvm_retire_pci_dma(struct device *dev) { (void)dev; }
+    void nv_rs_uvm_unmap_gpu_dev(struct device *dev) {
+        M.uvm_unmap_gpu_dev_calls++;
+        M.last_uvm_unmap_dev = dev;
+    }
+    void nv_rs_uvm_retire_pci_dma(struct device *dev) {
+        M.uvm_retire_pci_dma_calls++;
+        M.last_uvm_retire_dev = dev;
+    }
     void nv_rs_uvm_reclaim_backings(void) { M.uvm_reclaim_calls++; }
     bool nv_rs_uvm_drain_deferred_work(void) { M.uvm_drain_calls++; return false; }
     int nv_rs_acpi_power_state(struct pci_dev *p) { (void)p; return 0; }
 
     /* ---- Rust alloc/DMA registry & sysmem/event FFI mocks ---- */
     bool nv_rs_alloc_reg_insert(void *a, u64 c, u64 ch, u64 mc, bool up, u64 *tok) {
-        (void)a; (void)c; (void)ch; (void)mc; (void)up;
-        static u64 next_tok = 1;
-        if (tok) *tok = next_tok++;
-        return true;
+        (void)c; (void)mc; (void)up;
+        for (int i = 0; i < 16; i++) {
+            if (!g_alloc_slots[i].used) {
+                u64 t = g_next_alloc_tok++;
+                g_alloc_slots[i].used = true;
+                g_alloc_slots[i].freed = false;
+                g_alloc_slots[i].token = t;
+                g_alloc_slots[i].ptr = a;
+                g_alloc_slots[i].refs = 1;
+                g_alloc_slots[i].charge = ch;
+                if (tok) *tok = t;
+                return true;
+            }
+        }
+        return false;
     }
     bool nv_rs_alloc_reg_reserve(u64 c, bool up, bool pr, u64 pp, u64 tm, u64 mm) {
         (void)c; (void)up; (void)pr; (void)pp; (void)tm; (void)mm; return true;
@@ -2256,21 +2370,103 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)p; (void)pp; (void)tm; (void)mm; return true;
     }
     void nv_rs_alloc_reg_uncharge_shared(u64 p) { (void)p; }
-    void *nv_rs_alloc_reg_find(u64 t) { (void)t; return NULL; }
-    void *nv_rs_alloc_reg_retain(u64 t) { (void)t; return NULL; }
-    void *nv_rs_alloc_reg_retain_any(u64 t) { (void)t; return NULL; }
-    bool nv_rs_alloc_reg_retain_ptr(void *a) { (void)a; return false; }
+    void *nv_rs_alloc_reg_find(u64 t) {
+        for (int i = 0; i < 16; i++)
+            if (g_alloc_slots[i].used && !g_alloc_slots[i].freed && g_alloc_slots[i].token == t)
+                return g_alloc_slots[i].ptr;
+        return NULL;
+    }
+    void *nv_rs_alloc_reg_retain(u64 t) {
+        for (int i = 0; i < 16; i++) {
+            if (g_alloc_slots[i].used && !g_alloc_slots[i].freed && g_alloc_slots[i].token == t) {
+                g_alloc_slots[i].refs++;
+                return g_alloc_slots[i].ptr;
+            }
+        }
+        return NULL;
+    }
+    void *nv_rs_alloc_reg_retain_any(u64 t) {
+        for (int i = 0; i < 16; i++) {
+            if (g_alloc_slots[i].used && g_alloc_slots[i].token == t) {
+                g_alloc_slots[i].refs++;
+                return g_alloc_slots[i].ptr;
+            }
+        }
+        return NULL;
+    }
+    bool nv_rs_alloc_reg_retain_ptr(void *a) {
+        for (int i = 0; i < 16; i++) {
+            if (g_alloc_slots[i].used && g_alloc_slots[i].ptr == a) {
+                g_alloc_slots[i].refs++;
+                return true;
+            }
+        }
+        return false;
+    }
+    static bool mock_alloc_slot_put(int i, void **op, u64 *oc) {
+        assert(g_alloc_slots[i].refs > 0);
+        g_alloc_slots[i].refs--;
+        if (g_alloc_slots[i].refs == 0) {
+            if (op) *op = g_alloc_slots[i].ptr;
+            if (oc) *oc = g_alloc_slots[i].charge;
+            g_alloc_slots[i].used = false;
+            return true;
+        }
+        return false;
+    }
     bool nv_rs_alloc_reg_mark_freed_and_put(u64 t, void **op, u64 *oc) {
-        (void)t; if (op) *op = NULL; if (oc) *oc = 0; return false;
+        if (op) *op = NULL;
+        if (oc) *oc = 0;
+        for (int i = 0; i < 16; i++) {
+            if (g_alloc_slots[i].used && !g_alloc_slots[i].freed && g_alloc_slots[i].token == t) {
+                g_alloc_slots[i].freed = true;
+                return mock_alloc_slot_put(i, op, oc);
+            }
+        }
+        return false;
     }
     bool nv_rs_alloc_reg_put_token(u64 t, void **op, u64 *oc) {
-        (void)t; if (op) *op = NULL; if (oc) *oc = 0; return false;
+        if (op) *op = NULL;
+        if (oc) *oc = 0;
+        for (int i = 0; i < 16; i++)
+            if (g_alloc_slots[i].used && g_alloc_slots[i].token == t)
+                return mock_alloc_slot_put(i, op, oc);
+        return false;
     }
-    bool nv_rs_alloc_reg_put_ptr(void *a, u64 *oc) { (void)a; if (oc) *oc = 0; return false; }
-    void nv_rs_alloc_reg_for_each(void (*cb)(void *, void *), void *ctx) { (void)cb; (void)ctx; }
+    bool nv_rs_alloc_reg_put_ptr(void *a, u64 *oc) {
+        if (oc) *oc = 0;
+        for (int i = 0; i < 16; i++)
+            if (g_alloc_slots[i].used && g_alloc_slots[i].ptr == a)
+                return mock_alloc_slot_put(i, NULL, oc);
+        return false;
+    }
+    void nv_rs_alloc_reg_for_each(void (*cb)(void *, void *), void *ctx) {
+        for (int i = 0; i < 16; i++)
+            if (g_alloc_slots[i].used) cb(g_alloc_slots[i].ptr, ctx);
+    }
     u64 nv_rs_alloc_reg_total_pages(void) { return 0; }
-    void *nv_rs_alloc_reg_pop_any(u64 *oc) { if (oc) *oc = 0; return NULL; }
-    void *nv_rs_alloc_reg_abandon(u64 t) { (void)t; return NULL; }
+    void *nv_rs_alloc_reg_pop_any(u64 *oc) {
+        if (oc) *oc = 0;
+        for (int i = 0; i < 16; i++) {
+            if (g_alloc_slots[i].used) {
+                void *p = g_alloc_slots[i].ptr;
+                if (oc) *oc = g_alloc_slots[i].charge;
+                g_alloc_slots[i].used = false;
+                return p;
+            }
+        }
+        return NULL;
+    }
+    void *nv_rs_alloc_reg_abandon(u64 t) {
+        for (int i = 0; i < 16; i++) {
+            if (g_alloc_slots[i].used && g_alloc_slots[i].token == t) {
+                void *p = g_alloc_slots[i].ptr;
+                g_alloc_slots[i].used = false;
+                return p;
+            }
+        }
+        return NULL;
+    }
     void nv_rs_alloc_reg_release_storage(void) {}
 
     u64 nv_rs_pinned_area_bytes(u64 s, u64 e, u64 vs, u64 ve) {
@@ -2290,23 +2486,95 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return true;
     }
 
-    void *nv_rs_dma_reg_find(void *a, u32 g, void *d) { (void)a; (void)g; (void)d; return NULL; }
+    void *nv_rs_dma_reg_find(void *a, u32 g, void *d) {
+        for (int i = 0; i < 16; i++)
+            if (g_dma_slots[i].used && g_dma_slots[i].alloc_ptr == a &&
+                g_dma_slots[i].gpu_id == g && g_dma_slots[i].dev_ptr == d)
+                return g_dma_slots[i].dm_ptr;
+        return NULL;
+    }
     bool nv_rs_dma_reg_can_admit(void *a, void *ex, bool ns) { (void)a; (void)ex; (void)ns; return true; }
     u32 nv_rs_dma_reg_insert(void *a, u32 g, void *d, void *dm, bool ns) {
-        (void)a; (void)g; (void)d; (void)dm; (void)ns; return 0;
+        for (int i = 0; i < 16; i++) {
+            if (!g_dma_slots[i].used) {
+                g_dma_slots[i].used = true;
+                g_dma_slots[i].alloc_ptr = a;
+                g_dma_slots[i].gpu_id = g;
+                g_dma_slots[i].dev_ptr = d;
+                g_dma_slots[i].dm_ptr = dm;
+                g_dma_slots[i].needs_sync = ns;
+                return 0;
+            }
+        }
+        return 0x00000051u; /* NV_ERR_NO_MEMORY */
     }
-    bool nv_rs_dma_reg_mark_needs_sync(void *a, u32 g, void *d) { (void)a; (void)g; (void)d; return false; }
-    bool nv_rs_dma_reg_clear_needs_sync(void *a, u32 g, void *d) { (void)a; (void)g; (void)d; return false; }
-    bool nv_rs_dma_reg_has_any_needs_sync(void) { return false; }
-    size_t nv_rs_dma_reg_slot_len(void) { return 0; }
+    bool nv_rs_dma_reg_mark_needs_sync(void *a, u32 g, void *d) {
+        for (int i = 0; i < 16; i++)
+            if (g_dma_slots[i].used && g_dma_slots[i].alloc_ptr == a &&
+                g_dma_slots[i].gpu_id == g && g_dma_slots[i].dev_ptr == d) {
+                g_dma_slots[i].needs_sync = true;
+                return true;
+            }
+        return false;
+    }
+    bool nv_rs_dma_reg_clear_needs_sync(void *a, u32 g, void *d) {
+        for (int i = 0; i < 16; i++)
+            if (g_dma_slots[i].used && g_dma_slots[i].alloc_ptr == a &&
+                g_dma_slots[i].gpu_id == g && g_dma_slots[i].dev_ptr == d) {
+                g_dma_slots[i].needs_sync = false;
+                return true;
+            }
+        return false;
+    }
+    bool nv_rs_dma_reg_has_any_needs_sync(void) {
+        for (int i = 0; i < 16; i++)
+            if (g_dma_slots[i].used && g_dma_slots[i].needs_sync) return true;
+        return false;
+    }
+    size_t nv_rs_dma_reg_slot_len(void) { return 16; }
     bool nv_rs_dma_reg_entry_at(size_t i, void **oa, void **od, void **odm, bool *ons) {
-        (void)i; (void)oa; (void)od; (void)odm; (void)ons; return false;
+        if (i >= 16 || !g_dma_slots[i].used) return false;
+        if (oa) *oa = g_dma_slots[i].alloc_ptr;
+        if (od) *od = g_dma_slots[i].dev_ptr;
+        if (odm) *odm = g_dma_slots[i].dm_ptr;
+        if (ons) *ons = g_dma_slots[i].needs_sync;
+        return true;
     }
-    void *nv_rs_dma_reg_remove(void *a, u32 g, void *d) { (void)a; (void)g; (void)d; return NULL; }
-    void *nv_rs_dma_reg_pop_for_alloc(void *a) { (void)a; return NULL; }
-    void *nv_rs_dma_reg_pop_for_dev(void *d) { (void)d; return NULL; }
+    void *nv_rs_dma_reg_remove(void *a, u32 g, void *d) {
+        for (int i = 0; i < 16; i++) {
+            if (g_dma_slots[i].used && g_dma_slots[i].alloc_ptr == a &&
+                g_dma_slots[i].gpu_id == g && g_dma_slots[i].dev_ptr == d) {
+                void *dm = g_dma_slots[i].dm_ptr;
+                g_dma_slots[i].used = false;
+                return dm;
+            }
+        }
+        return NULL;
+    }
+    void *nv_rs_dma_reg_pop_for_alloc(void *a) {
+        for (int i = 0; i < 16; i++) {
+            if (g_dma_slots[i].used && g_dma_slots[i].alloc_ptr == a) {
+                void *dm = g_dma_slots[i].dm_ptr;
+                g_dma_slots[i].used = false;
+                return dm;
+            }
+        }
+        return NULL;
+    }
+    void *nv_rs_dma_reg_pop_for_dev(void *d) {
+        for (int i = 0; i < 16; i++) {
+            if (g_dma_slots[i].used && g_dma_slots[i].dev_ptr == d) {
+                void *dm = g_dma_slots[i].dm_ptr;
+                g_dma_slots[i].used = false;
+                return dm;
+            }
+        }
+        return NULL;
+    }
     void nv_rs_dma_reg_for_each_alloc(void *a, void (*cb)(void *, void *), void *ctx) {
-        (void)a; (void)cb; (void)ctx;
+        for (int i = 0; i < 16; i++)
+            if (g_dma_slots[i].used && g_dma_slots[i].alloc_ptr == a)
+                cb(g_dma_slots[i].dm_ptr, ctx);
     }
 
     int nv_rs_sysmem_make_uncached(struct page **p, u64 c) { (void)p; (void)c; return 0; }
@@ -2413,7 +2681,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 g, u64 rg, u64 ip, u32 xid, u32 mfi,
                                             u32 *ch, u32 *tsg, u32 *diag, bool *stale, bool *retry) {
-        (void)g; (void)rg; (void)ip; (void)xid; (void)mfi;
+        (void)g; (void)rg; (void)xid; (void)mfi;
+        if (M.rc_recover_pgraph_calls < 8)
+            M.rc_recover_pgraph_inst_ptrs[M.rc_recover_pgraph_calls] = ip;
         M.rc_recover_pgraph_calls++;
         if (ch) *ch = 3;
         if (tsg) *tsg = 4;
@@ -2507,6 +2777,9 @@ TEST_HARNESS_C = textwrap.dedent(
     extern void nv_rs_rmapi_bar1_static_clear(u32 gpu_id);
     extern void nv_rs_rmapi_node_lock(void);
     extern void nv_rs_rmapi_node_unlock(void);
+    extern u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
+    extern void nv_rs_rmapi_os_free_pages(u64 token);
+    extern u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 
     struct reader_ctx {
         int reads;
@@ -2561,6 +2834,11 @@ TEST_HARNESS_C = textwrap.dedent(
     static void test_init_gpu_add_remove_and_telemetry(void)
     {
         mock_rmapi_reset();
+        M.runtime_engines_enabled = true;
+        M.idle_pstate_enabled = true;
+        M.laptop_tgp_allow_override = 1;
+        M.laptop_tgp_gen = 1;
+        M.laptop_tgp_target_mw = 150000;
         assert(nv_rs_rmapi_node_init() == 0);
         assert(M.rmapi_init_calls == 1);
         assert(M.active_misc_devs >= 1);
@@ -2584,10 +2862,24 @@ TEST_HARNESS_C = textwrap.dedent(
         /* Power telemetry & DMA bit negotiation (clamped to desc.dma_bits=47, skipped when already wide) */
         nv_rs_rmapi_update_power_telemetry(gpu_id, 1, 5, 12, 250000);
         nv_rs_rmapi_set_power_cap_mw(gpu_id, 220000);
-        nv_rs_rmapi_set_laptop_tgp_status(gpu_id, 1, 150000, 0, 1, 150000, 0, false);
+        nv_rs_rmapi_set_laptop_tgp_status(gpu_id, 3, 150000, 0, 1, 150000, 0, false);
         nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, 2);
         nv_rs_rmapi_set_gcx_support(gpu_id, true, false);
         nv_rs_rmapi_set_rtd3_enabled(gpu_id, true);
+
+        struct seq_file seq;
+        assert(mock_render_proc("information", &seq));
+        assert(strstr(seq.buf, "Tensor FP32-Acc Rate: \t full\n") != NULL);
+        assert(mock_render_proc("power", &seq));
+        assert(strstr(seq.buf, "Runtime D3 status:          Enabled (coarse-grained)\n") != NULL);
+        assert(strstr(seq.buf, " Video Memory Self Refresh: Supported\n") != NULL);
+        assert(strstr(seq.buf, " Video Memory Off:          Not Supported\n") != NULL);
+        assert(strstr(seq.buf, "Idle P-State Governor:      low-power\n") != NULL);
+        assert(strstr(seq.buf, "Idle P-State Transitions:   5\n") != NULL);
+        assert(strstr(seq.buf, "Idle P-State Total Seconds: 12\n") != NULL);
+        assert(strstr(seq.buf, "Power Limit Override:       220.000 W (220000 mW)\n") != NULL);
+        assert(strstr(seq.buf, "150000 mW") != NULL);
+
         assert(nv_rs_rmapi_gpu_dma_bits(gpu_id) == 47);
         nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 52);
         assert(M.pci_widen_dma_calls == 1 && M.last_widen_dma_bits == 47);
@@ -2684,6 +2976,8 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(epoch != 0);
         nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x100000ULL, 13u, 0x1u, 0x2u, 0x3u, epoch);
         assert(M.rc_recover_pgraph_calls == 1);
+        assert(M.rc_recover_pgraph_inst_ptrs[0] == 0x100000ULL);
+        assert(mock_pending_work_count() == 0);
 
         /* 2. Deferred scheduling + cancel by inst_ptr skips canceled entry when worker runs */
         M.run_work_inline = false;
@@ -2692,17 +2986,21 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(e1 != 0 && e2 != 0);
         nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x200000ULL, 13u, 0x1u, 0x2u, 0x3u, e1);
         nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x300000ULL, 31u, 0x1u, 0x2u, 0x3u, e2);
+        assert(mock_pending_work_count() == 1);
         nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id, 0x200000ULL);
-        assert(M.last_queued_work != NULL && M.last_queued_work->func != NULL);
-        M.last_queued_work->func(M.last_queued_work);
+        mock_flush_pending_works();
+        assert(mock_pending_work_count() == 0);
         assert(M.rc_recover_pgraph_calls == 2); /* 0x200000 canceled, 0x300000 recovered */
+        assert(M.rc_recover_pgraph_inst_ptrs[1] == 0x300000ULL);
 
         /* 3. Purge clears queued fault without recovering */
         u64 e3 = nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
         assert(e3 != 0);
         nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x380000ULL, 31u, 0x1u, 0x2u, 0x3u, e3);
+        assert(mock_pending_work_count() == 1);
         nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id);
-        M.last_queued_work->func(M.last_queued_work);
+        mock_flush_pending_works();
+        assert(mock_pending_work_count() == 0);
         assert(M.rc_recover_pgraph_calls == 2);
 
         /* 4. Synchronous RC fault & release_slots */
@@ -2723,7 +3021,8 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_rmapi_reset();
         assert(nv_rs_rmapi_node_init() == 0);
 
-        struct device gdev = { .refs = 1 };
+        struct device gdev = { .refs = 1, .dma_mask_val = DMA_BIT_MASK(47) };
+        M.owner_pci_stub.dev = &gdev;
         struct reader_ctx rctx = { 0, 0 };
         struct nv_rs_gpu_owner owner = { .refs = 1 };
         struct nv_rs_rmapi_gpu_desc desc = make_desc(&gdev, &rctx, &owner);
@@ -2762,10 +3061,26 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id);
         nv_rs_rmapi_node_unlock();
 
-        /* PCI DMA retire / unmap */
-        struct nv_rs_pci pci_stub = { .id = 1 };
+        /* PCI DMA retire / unmap against real registered sysmem DMA mappings & UVM hooks */
+        u64 alloc_tok = 0, dma_addr = 0;
+        assert(nv_rs_rmapi_os_alloc_pages(1, PAGE_SIZE, false, 0, &alloc_tok) == 0);
+        assert(alloc_tok != 0);
+        assert(nv_rs_rmapi_os_page_dma(gpu_id, alloc_tok, 0, &dma_addr) == 0);
+        assert(dma_addr != 0 && M.dma_map_page_calls == 1 && M.dma_unmap_page_calls == 0);
+
+        struct nv_rs_pci pci_stub = { .id = 1, .dev = &gdev };
         nv_rs_rmapi_retire_pci_dma(&pci_stub);
+        assert(M.dma_unmap_page_calls == 1 && M.last_dma_unmap_dev == &gdev);
+        assert(M.uvm_retire_pci_dma_calls == 1 && M.last_uvm_retire_dev == &gdev);
+
+        dma_addr = 0;
+        assert(nv_rs_rmapi_os_page_dma(gpu_id, alloc_tok, 0, &dma_addr) == 0);
+        assert(dma_addr != 0 && M.dma_map_page_calls == 2);
         nv_rs_rmapi_unmap_pci_dma(&pci_stub);
+        assert(M.dma_unmap_page_calls == 2 && M.last_dma_unmap_dev == &gdev);
+        assert(M.uvm_unmap_gpu_dev_calls == 1 && M.last_uvm_unmap_dev == &gdev);
+
+        nv_rs_rmapi_os_free_pages(alloc_tok);
 
         nv_rs_rmapi_node_gpu_remove_by_bdf(0, 0x18, 0);
         nv_rs_rmapi_node_exit();
@@ -2873,6 +3188,7 @@ class RmapiNodeHostTests(unittest.TestCase):
         cmd = cc_cmd() + [
             "-std=gnu11",
             "-UNDEBUG",
+            "-DCONFIG_PROC_FS=1",
             "-Wall",
             "-Wextra",
             "-Werror",
