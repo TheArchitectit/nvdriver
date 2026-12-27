@@ -575,6 +575,7 @@ MOCK_HEADERS: dict[str, str] = {
             int active_rwsem_writes;
             int live_allocs;
             int total_page_allocs;
+            int alloc_pages_calls;
             int total_mod_refs;
             int total_file_refs;
             int active_iomaps;
@@ -986,6 +987,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
 
     struct page *alloc_pages(gfp_t gfp, unsigned int order) {
         (void)gfp;
+        M.alloc_pages_calls++;
         if (order > 6) return NULL;
         int n = 1 << order;
         for (int i = 0; i <= MOCK_MAX_PAGES - n; i++) {
@@ -1073,14 +1075,15 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return true;
     }
-    static void pending_dwork_add(struct delayed_work *dwork) {
-        if (!dwork) return;
+    static bool pending_dwork_add(struct delayed_work *dwork) {
+        if (!dwork) return false;
         for (int i = 0; i < g_pending_dwork_count; i++) {
             if (g_pending_dworks[i] == dwork)
-                return;
+                return true;
         }
         assert(g_pending_dwork_count < 16);
         g_pending_dworks[g_pending_dwork_count++] = dwork;
+        return false;
     }
     static bool pending_dwork_remove(struct delayed_work *dwork) {
         for (int i = 0; i < g_pending_dwork_count; i++) {
@@ -1095,25 +1098,29 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(dwork != NULL && dwork->work.func != NULL);
         pending_dwork_remove(dwork);
         if (M.last_delayed_work == dwork)
-            M.last_delayed_work = NULL;
+            M.last_delayed_work = g_pending_dwork_count > 0
+                ? g_pending_dworks[g_pending_dwork_count - 1]
+                : NULL;
         dwork->work.func(&dwork->work);
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
         (void)wq; (void)delay;
-        pending_dwork_add(dwork);
+        bool was_pending = pending_dwork_add(dwork);
         M.last_delayed_work = dwork;
-        return true;
+        return !was_pending;
     }
     bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
         (void)wq; (void)delay;
-        pending_dwork_add(dwork);
+        bool was_pending = pending_dwork_add(dwork);
         M.last_delayed_work = dwork;
-        return true;
+        return was_pending;
     }
     bool cancel_delayed_work(struct delayed_work *dwork) {
         bool was_pending = pending_dwork_remove(dwork);
         if (M.last_delayed_work == dwork)
-            M.last_delayed_work = NULL;
+            M.last_delayed_work = g_pending_dwork_count > 0
+                ? g_pending_dworks[g_pending_dwork_count - 1]
+                : NULL;
         return was_pending;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
@@ -1895,6 +1902,14 @@ TEST_HARNESS_C = textwrap.dedent(
         struct test_bar1_revoker *tr = container_of(rev, struct test_bar1_revoker, base);
         tr->fired++;
     }
+    static void register_bar1_revoker(struct nv_rs_kms_memory *mem, struct test_bar1_revoker *rev) {
+        rev->base.revoke = on_bar1_revoke;
+        rev->fired = 0;
+        INIT_LIST_HEAD(&rev->base.link);
+        mutex_lock(&mem->bar1_revoke_lock);
+        list_add_tail(&rev->base.link, &mem->bar1_revokers);
+        mutex_unlock(&mem->bar1_revoke_lock);
+    }
 
     static void test_memory_and_bar1_revocation(void)
     {
@@ -1915,12 +1930,15 @@ TEST_HARNESS_C = textwrap.dedent(
         struct nv_rs_kms_device *dev = NULL;
         assert(ops.open_device(0x101u, &dev) == 0);
 
-        /* Allocation above max_alloc_mb fails */
+        /* Allocation above max_alloc_mb fails before reaching the page allocator */
+        int alloc_calls_before = M.alloc_pages_calls;
         assert(ops.alloc_memory(dev, 8ULL * 1024ULL * 1024ULL, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM) == NULL);
+        assert(M.alloc_pages_calls == alloc_calls_before);
 
-        /* 1. Sysmem allocation + export/import by handle_id + disown */
+        /* 1. Sysmem allocation within cap succeeds via page allocator + export/import + disown */
         struct nv_rs_kms_memory *sysm = ops.alloc_memory(dev, PAGE_SIZE * 2, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM);
         assert(sysm != NULL && sysm->is_vidmem == 0 && sysm->page_count == 2);
+        assert(M.alloc_pages_calls > alloc_calls_before);
         u64 hid = 0;
         assert(ops.export_memory(dev, sysm, &hid) == 0 && hid != 0);
         struct nv_rs_kms_memory *imp = ops.import_memory(dev, hid, PAGE_SIZE * 2);
@@ -1932,21 +1950,15 @@ TEST_HARNESS_C = textwrap.dedent(
         M.bar1_map_rc = 0;
         struct nv_rs_kms_memory *dynm = ops.alloc_memory(dev, PAGE_SIZE, 0, 0, 0);
         assert(dynm != NULL && dynm->is_vidmem == 1 && dynm->bar1_cookie != 0 && dynm->bar1_phys != 0);
-        struct test_bar1_revoker dyn_rev = { .base = { .revoke = on_bar1_revoke }, .fired = 0 };
-        INIT_LIST_HEAD(&dyn_rev.base.link);
-        mutex_lock(&dynm->bar1_revoke_lock);
-        list_add_tail(&dyn_rev.base.link, &dynm->bar1_revokers);
-        mutex_unlock(&dynm->bar1_revoke_lock);
+        struct test_bar1_revoker dyn_rev;
+        register_bar1_revoker(dynm, &dyn_rev);
 
         /* 3. Static BAR1 vidmem allocation (vram_static_bar1_phys != 0 -> bar1_cookie == 0) */
         M.vram_static_bar1_phys = 0xe8000000ULL;
         struct nv_rs_kms_memory *statm = ops.alloc_memory(dev, PAGE_SIZE, 0, 0, 0);
         assert(statm != NULL && statm->is_vidmem == 1 && statm->bar1_cookie == 0 && statm->bar1_phys == 0xe8000000ULL);
-        struct test_bar1_revoker stat_rev = { .base = { .revoke = on_bar1_revoke }, .fired = 0 };
-        INIT_LIST_HEAD(&stat_rev.base.link);
-        mutex_lock(&statm->bar1_revoke_lock);
-        list_add_tail(&stat_rev.base.link, &statm->bar1_revokers);
-        mutex_unlock(&statm->bar1_revoke_lock);
+        struct test_bar1_revoker stat_rev;
+        register_bar1_revoker(statm, &stat_rev);
 
         /* Dynamic BAR1 revoke (suspend/teardown): revokes dynm ONLY, preserves statm */
         M.captured_bar1_revoke_fn(0x101u);
@@ -2037,6 +2049,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(nv_rs_kms_semsurf_cancel_advances(ss) == true);
         assert(ops.semsurf_signal(ss, 0, 50) == 0);
         assert(ops.semsurf_read(ss, 0, &val) == 0 && val == 50); /* advance was canceled */
+        assert(wc3.fired == 0); /* canceled waiter must not fire when crossing threshold 20 */
 
         ops.semsurf_destroy(dev, ss);
 
@@ -2144,6 +2157,9 @@ TEST_HARNESS_C = textwrap.dedent(
     static void test_chardev_ioctl_and_poll(void)
     {
         mock_modeset_reset();
+        M.gpu_count = 2;
+        M.gpu_ids[0] = 0x101u;
+        M.gpu_ids[1] = 0x202u;
         *mock_param_virtual_display() = true;
         *mock_param_virtual_heads() = 2;
         assert(mock_modeset_module_init() == 0);
@@ -2159,10 +2175,12 @@ TEST_HARNESS_C = textwrap.dedent(
         /* Unknown ioctl cmd -> -ENOTTY */
         assert(fops->unlocked_ioctl(&filp, 0xdeadbeefu, 0) == -ENOTTY);
 
-        /* ALLOC_DEVICE (cmd=0, 580 ABI) */
+        /* ALLOC_DEVICE (cmd=0, 580 ABI) targeting non-zero GPU instance 1 (0x202u) */
         u8 alloc_buf[1024];
         memset(alloc_buf, 0, sizeof(alloc_buf));
         snprintf((char *)alloc_buf, 32, "580.178.04");
+        u32 req_rm_device_id = 1u;
+        memcpy(alloc_buf + 32u, &req_rm_device_id, sizeof(req_rm_device_id));
         struct nv_rs_nvkms_ioctl_params ip = {
             .cmd = 0u,
             .size = sizeof(alloc_buf),
