@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Offline unit tests for tools/vm/window_chan_sampler.c."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / "tools" / "vm" / "window_chan_sampler.c"
+
+MOCK_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+static int env_int(const char *name) {
+    const char *v = getenv(name);
+    return (v && *v) ? atoi(v) : 0;
+}
+
+static uint32_t *g_bar = NULL;
+static int g_mmaps = 0;
+static int g_munmaps = 0;
+static int g_opens = 0;
+static int g_tick = 0;
+
+extern int __real_open(const char *path, int flags, ...);
+int __wrap_open(const char *path, int flags, ...) {
+    if (path && strncmp(path, "/sys/bus/pci/devices/", 21) == 0) {
+        g_opens++;
+        return dup(0);
+    }
+    mode_t mode = 0;
+    if (flags & 0100) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+        return __real_open(path, flags, mode);
+    }
+    return __real_open(path, flags);
+}
+
+extern void *__real_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
+void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    (void)addr; (void)prot; (void)flags; (void)fd; (void)off;
+    if (env_int("FAIL_MMAP")) {
+        errno = ENODEV;
+        return MAP_FAILED;
+    }
+    g_bar = calloc(1, len);
+    if (!g_bar) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    /* Seed distinct initial PUT/GET for window 0 and window 2. */
+    g_bar[(0x690000UL + 0 * 0x1000) / 4] = 0x00000010u;
+    g_bar[(0x690000UL + 0 * 0x1000 + 4) / 4] = 0x00000008u;
+    g_bar[(0x690000UL + 2 * 0x1000) / 4] = 0x00000020u;
+    g_bar[(0x690000UL + 2 * 0x1000 + 4) / 4] = 0x00000020u;
+    g_mmaps++;
+    return g_bar;
+}
+
+extern int __real_munmap(void *addr, size_t len);
+int __wrap_munmap(void *addr, size_t len) {
+    (void)len;
+    if (addr == g_bar) {
+        g_munmaps++;
+        free(g_bar);
+        g_bar = NULL;
+        return 0;
+    }
+    return __real_munmap(addr, len);
+}
+
+int __wrap_clock_gettime(clockid_t clk, struct timespec *ts) {
+    (void)clk;
+    /* Advance simulated time cleanly: after first loop pass, mutate window 0 GET -> 0x10,
+     * then jump past 1 second so the sampler exits cleanly. */
+    g_tick++;
+    if (g_tick == 1) {
+        ts->tv_sec = 100;
+        ts->tv_nsec = 0;
+    } else if (g_tick <= 6) {
+        ts->tv_sec = 100;
+        ts->tv_nsec = (long)(g_tick * 1000);
+    } else if (g_tick == 7) {
+        if (g_bar) g_bar[(0x690000UL + 0 * 0x1000 + 4) / 4] = 0x00000010u;
+        ts->tv_sec = 100;
+        ts->tv_nsec = 50000;
+    } else if (g_tick == 8) {
+        ts->tv_sec = 100;
+        ts->tv_nsec = 60000;
+    } else {
+        ts->tv_sec = 102;
+        ts->tv_nsec = 0;
+    }
+    return 0;
+}
+
+__attribute__((destructor))
+static void dump_counters(void) {
+    fprintf(stderr, "MOCK_SAMPLER opens=%d mmaps=%d munmaps=%d\n", g_opens, g_mmaps, g_munmaps);
+}
+"""
+
+
+def _build_sampler(tmpdir: Path) -> Path:
+    mock_c = tmpdir / "mock.c"
+    exe = tmpdir / "window_chan_sampler"
+    mock_c.write_text(MOCK_C, encoding="utf-8")
+    cc = os.environ.get("CC", "cc")
+    subprocess.run(
+        [
+            cc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Wshadow",
+            "-Werror",
+            "-Wl,--wrap=open",
+            "-Wl,--wrap=mmap",
+            "-Wl,--wrap=munmap",
+            "-Wl,--wrap=clock_gettime",
+            str(SOURCE),
+            str(mock_c),
+            "-o",
+            str(exe),
+        ],
+        check=True,
+        timeout=60,
+    )
+    return exe
+
+
+@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+class WindowChanSamplerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="nvdriver-win-sampler-")
+        cls.addClassCleanup(cls._tmpdir.cleanup)
+        cls.exe = _build_sampler(Path(cls._tmpdir.name))
+
+    def _run(self, *args: str, extra_env=None):
+        env = dict(os.environ)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [str(self.exe), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+
+    def _counters(self, stderr: str) -> dict[str, int]:
+        for line in stderr.splitlines():
+            if line.startswith("MOCK_SAMPLER "):
+                return {k: int(v) for k, v in (item.split("=", 1) for item in line.split()[1:])}
+        self.fail(f"missing MOCK_SAMPLER in stderr: {stderr!r}")
+
+    def test_samples_window_changes_and_unmaps_bar(self) -> None:
+        res = self._run("0000:01:00.0", "1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertIn("100000003000 0 00000010 00000008", lines)
+        self.assertIn("100000005000 2 00000020 00000020", lines)
+        self.assertIn("100000060000 0 00000010 00000010", lines)
+        c = self._counters(res.stderr)
+        self.assertEqual(c["opens"], 1)
+        self.assertEqual(c["mmaps"], 1)
+        self.assertEqual(c["munmaps"], 1)
+
+    def test_rejects_bad_bdf_duration_and_argc_without_opening_sysfs(self) -> None:
+        bad_cases = (
+            ("0000:01:00.0",),
+            ("0000:01:00.0", "1", "extra"),
+            ("../etc", "1"),
+            ("0000:01:00.0/foo", "1"),
+            ("", "1"),
+            ("0" * 120 + ":0.0", "1"),
+            ("0000:01:00.0", "0"),
+            ("0000:01:00.0", "-3"),
+            ("0000:01:00.0", "86401"),
+            ("0000:01:00.0", "99999999999999999999999"),
+            ("0000:01:00.0", "10s"),
+        )
+        for argv in bad_cases:
+            with self.subTest(argv=argv):
+                res = self._run(*argv)
+                self.assertEqual(res.returncode, 2)
+                c = self._counters(res.stderr)
+                self.assertEqual(c["opens"], 0)
+
+    def test_mmap_failure_exits_1_cleanly(self) -> None:
+        res = self._run("0000:01:00.0", "1", extra_env={"FAIL_MMAP": "1"})
+        self.assertEqual(res.returncode, 1)
+        c = self._counters(res.stderr)
+        self.assertEqual(c["opens"], 1)
+        self.assertEqual(c["mmaps"], 0)
+        self.assertEqual(c["munmaps"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
