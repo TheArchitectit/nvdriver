@@ -1281,6 +1281,115 @@ fn fan_cooler_status_row_needs_the_type_that_was_set() {
 }
 
 #[test]
+fn fan_cooler_report_joins_the_rom_with_the_pmu_answer() {
+    use crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu;
+    let (rom, [_, _, policy]) = fan_cooler_set_row_rom();
+    let words = Gv100FanCoolerWords {
+        source: SCI_FAN_ON,
+        events: 0x60,
+    };
+    let read = |edits: &[(usize, u8)], slot| {
+        let mut rom = rom.clone();
+        for &(at, value) in edits {
+            rom[at] = value;
+        }
+        let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+        vbios.gv100_fan_cooler_report(slot, words)
+    };
+    let report = read(&[], 2).unwrap();
+    let info = LiveFanCoolerInfo {
+        cooler_idx: [0xff; 4],
+        flags: 0x47,
+        tach_rate: 3,
+        tach_supported: true,
+        control_unit: 2,
+        tach_pin: 21,
+        pwm_scale_slope: 0x1000,
+        pwm_scale_offset: 0,
+        pwm_source: 10,
+        pwm_freq_hz: 25_000,
+        max_fan_events: 0x60,
+        max_fan_min_time_ms: 3000,
+        control: LiveFanCoolerControl {
+            rpm: [2976, 4000],
+            pwm: [0x199a, 0xe666],
+            max_fan_pwm: 0xcccd,
+            tach_gain: 0x1200,
+        },
+    };
+    let identity = LiveFanCoolerIdentity {
+        cooler_slot: 2,
+        cooler_type: 2,
+        info,
+    };
+    assert_eq!(report.identity, identity);
+    // Stock INFO reports the logical GPIO function (+0xa4, 0x0a -> 11), while the SET row
+    // carries the resolved hardware PWM source (+0xb2 -> SET +0x30, SCI_FAN = 10).
+    let mut remapped_rom = rom.clone();
+    (
+        remapped_rom[FAN_COOLER_ROW + 10],
+        remapped_rom[FAN_GPIO + 12],
+    ) = (0x0a, 0x0a);
+    let remapped_vbios = Vbios::new(&remapped_rom, 0, 0x900, 0).unwrap();
+    let mut set_row = [0u8; GV100_FAN_COOLER_SET_ROW_BYTES];
+    let mut set_words = words;
+    assert_eq!(
+        remapped_vbios.write_gv100_fan_cooler_set_row(2, &mut set_words, &mut set_row),
+        Some(())
+    );
+    assert_eq!(le::idx::u32(&set_row, 0x30), 10);
+    assert_eq!(
+        remapped_vbios
+            .gv100_fan_cooler_report(2, words)
+            .unwrap()
+            .identity
+            .info
+            .pwm_source,
+        11
+    );
+
+    // The unit follows the policy that names this cooler.
+    let unit = |at, value| read(&[(at, value)], 2).unwrap().identity.info.control_unit;
+    assert_eq!(unit(policy + 1, 0b110), 1);
+    assert_eq!(unit(policy + 2, 1), 0, "policy on another cooler");
+    assert_eq!(unit(policy, 0), 0, "no policy");
+    for (edits, slot, what) in [
+        (&[][..], 1, "empty slot"),
+        (&[][..], 32, "slot 32"),
+        (&[(FAN_COOLER_ROW + 5, 0)][..], 2, "row that is not sent"),
+    ] {
+        assert_eq!(read(edits, slot), None, "{what}");
+    }
+
+    let row = Gv100FanCoolerStatus {
+        rpm: 1000,
+        pwm_current: 0x4000,
+        pwm_requested: 0x5000,
+        max_fan: true,
+        pwm_actual: 0x6000,
+        rpm_target: 3000,
+        rpm_last: 990,
+    };
+    let status = report.status(&row);
+    // The duty bounds count only for control unit 1, so the answer below does not show them.
+    let bounds = (status.pwm_min_fxp16, status.pwm_max_fxp16);
+    assert_eq!(bounds, (0x199a, 0xe666));
+    let mut reply = [0u8; 776];
+    le::idx::put_u32(&mut reply, 4, 1 << 2);
+    let pwm = Some(row.pwm_current);
+    let done = fan_cooler_get_status_with_pmu(pwm, Some(identity), Some(status), &mut reply);
+    assert_eq!(done, NvStatus::OK);
+    let words: Vec<u32> = (0..12)
+        .map(|at| le::idx::u32(&reply, 8 + 2 * 48 + 4 * at))
+        .collect();
+    // Types, speed; minimum 2976, maximum, current and target level over 4000 rpm; the rest raw.
+    let expected = [
+        0x0202, 1000, 0xbe77, 0x10000, 0x4000, 0xc000, 0x4000, 0x5000, 1, 0x6000, 3000, 990,
+    ];
+    assert_eq!(words, expected);
+}
+
+#[test]
 fn fan_table_summary_is_passive_only_for_tables_it_can_read() {
     use crate::gpu::fan_cooler::{
         verified_summary,
@@ -2684,9 +2793,10 @@ fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> 
     let mut rom = vec![0u8; 0x1000];
     rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
     rom[12..18].copy_from_slice(&[0x50, 2, 0x74, 0, 0x40, 0]);
-    // Slot 0x00 (PSTATE) -> 0x100, Slot 0x38 (VPSTATE) -> 0x300, Slot 0x6c (VOLT_DEVICE) -> 0x500
+    // Slot 0x00 (PSTATE), 0x38 (VPSTATE), 0x68 (VOLT_RAIL), 0x6c (VOLT_DEVICE)
     rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
     rom[0x40 + 0x38..0x40 + 0x3c].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&0x480u32.to_le_bytes());
     rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x500u32.to_le_bytes());
 
     // PSTATE table at 0x100: 1 entry (P0), hs=6, bs=4, n=1, ss=6, sn=1
@@ -2703,11 +2813,14 @@ fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> 
     let r1 = r0 + 8;
     rom[r1 + 4..r1 + 8].copy_from_slice(&boost_mhz.to_le_bytes());
 
-    // VOLT_DEVICE table at 0x500: 1 entry, hs=4, es=28, n=1
-    rom[0x500..0x504].copy_from_slice(&[0x10, 4, 28, 1]);
-    rom[0x504] = 0x03; // PWM
-    rom[0x504 + 8..0x504 + 12].copy_from_slice(&vmin_uv.to_le_bytes());
-    rom[0x504 + 12..0x504 + 16].copy_from_slice(&vmax_uv.to_le_bytes());
+    rom[0x480..0x489].copy_from_slice(&[0x10, 5, 12, 1, 0, 0x26, 0xf7, 0x0a, 0]);
+    rom[0x500..0x504].copy_from_slice(&[0x10, 4, 24, 1]);
+    let spec = VoltDevSpec {
+        min_uv: vmin_uv,
+        max_uv: vmax_uv,
+        ..VoltDevSpec::DEFAULT
+    };
+    spec.write(&mut rom[0x504..0x504 + 24]);
     rom
 }
 
@@ -3514,24 +3627,20 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
         assert_eq!(parse_volt(&rom), None, "legacy P[20] at {slot:#x}");
     }
 
-    // Reused V/F profile fixture (PMU type 0x03, zero PWM params, no VOLT_RAIL) is rejected.
+    // Legacy PMU type 0x03 in VOLT_DEVICE is rejected.
     let mut vf_rom = vf_profile_rom(1380, 1245, 650_000, 950_000);
+    vf_rom[0x504] = 0x03;
     assert_eq!(parse_volt(&vf_rom), None);
 
     // Real-shaped VOLT_RAIL + slot-0 SLEEP (`raw_op=1` in byte 11) + slot-1 DEFAULT (`flags=1`
     // in byte 15, 950 mV cap): `parse_volt_config` masks bytes 11/15 and selects slot 1.
-    vf_rom[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&0x480u32.to_le_bytes());
-    vf_rom[0x480..0x485].copy_from_slice(&[0x10, 5, 12, 1, 0]);
-    vf_rom[0x485..0x489].copy_from_slice(&718_750u32.to_le_bytes());
     vf_rom[0x500..0x504].copy_from_slice(&[0x10, 4, 24, 2]);
     VoltDevSpec {
         raw_op: 1,
-        max_uv: 950_000,
         ..VoltDevSpec::DEFAULT
     }
     .write(&mut vf_rom[0x504..0x504 + 24]);
     VoltDevSpec {
-        raw_op: 0,
         max_uv: 950_000,
         flags: 1,
         ..VoltDevSpec::DEFAULT
@@ -3547,6 +3656,21 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
         ),
         (1, 500_000, 950_000, 6_250)
     );
+    vf_rom[0x80..0x84].copy_from_slice(&0x600u32.to_le_bytes());
+    vf_rom[0x600..0x605].copy_from_slice(&[0x10, 4, 25, 1, 0x07]);
+    vf_rom[0x504 + 11] = 5;
+    let vb = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
+    assert!(vbios_volt_bounds(&vb).is_none());
+    let eq_idx = GROUPS.iter().position(|g| g.class == 0x26).unwrap();
+    let mut eq = [0u8; 0x30];
+    let ok = emit(&vb, eq_idx, &mut |o, b| eq[o as usize] = b);
+    assert_eq!(
+        (ok, crate::le::u32(&eq, 0x2c)),
+        (Some(()), VoltDevSpec::DEFAULT.max_uv)
+    );
+    vf_rom[14] = 0x6c;
+    let short = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
+    assert!(vbios_volt_bounds(&short).is_none());
 }
 
 #[test]

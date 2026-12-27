@@ -257,7 +257,7 @@ fn save_sizes(g: &Ga10xGpu) -> Option<(u64, u64)> {
 #[cfg(not(test))]
 pub(crate) fn reserve(gpu_id: u32) {
     let (claimed, replaced) = {
-        let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
         // SAFETY: the lock is held.
         let slot = unsafe { &mut *RESERVED.0.get() };
         let Some(g) = crate::ga10x::get(gpu_id) else {
@@ -297,7 +297,7 @@ pub(crate) fn reserve(gpu_id: u32) {
         _ => None,
     };
     let discarded = {
-        let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
         // SAFETY: the lock is held.
         let slot = unsafe { &mut *RESERVED.0.get() };
         let gpu_present = crate::ga10x::get(gpu_id).is_some();
@@ -319,7 +319,7 @@ pub(crate) fn reserve(gpu_id: u32) {
 #[cfg(not(test))]
 pub(crate) fn unreserve(gpu_id: u32) {
     let removed = {
-        let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
         let removed = take_reserved(gpu_id);
         if let Some(g) = crate::ga10x::get(gpu_id) {
             g.sleep_release_gsp();
