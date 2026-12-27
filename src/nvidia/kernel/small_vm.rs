@@ -747,3 +747,493 @@ impl Drop for SmallVm {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use crate::gpu::{self, KernelGpu, ProbeInfo};
+    use core::mem::MaybeUninit;
+    use std::boxed::Box;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_event_process(value: bool);
+        fn fixture_fault_cpu_fail_alloc(value: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_fail_nth_dma(n: u32);
+        fn fixture_live_dma() -> u32;
+        fn fixture_small_vm_produce(address: u64, index: u32, value: u32) -> i32;
+    }
+
+    unsafe extern "C" fn fixture_gpu_owner_destroy(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_retry(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_lock(_owner: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fixture_gpu_owner_unlock(_owner: *mut c_void) {}
+
+    struct FixtureReset;
+
+    impl FixtureReset {
+        fn new() -> Self {
+            Self::reset();
+            Self
+        }
+
+        fn reset() {
+            // SAFETY: Resets process-global host mock toggles between serialized kernel-unit tests.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+                fixture_fail_nth_dma(0);
+                fixture_mmio_disable();
+            }
+        }
+    }
+
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            Self::reset();
+        }
+    }
+
+    struct GpuFixture {
+        pci: *mut c_void,
+        raw: *mut KernelGpu,
+    }
+
+    impl GpuFixture {
+        fn new(boot_family: u32, device: u16, flags: u32) -> Self {
+            // SAFETY: Allocates a mock PCI handle and owned `KernelGpu` storage initialized via
+            // `nv_rs_gpu_prepare_owned` and `nv_rs_gpu_set_probe_identity`.
+            unsafe {
+                let boot0 = boot_family | 0xa1;
+                fixture_mmio_set(0, boot0);
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                let storage = Box::into_raw(Box::new(MaybeUninit::<KernelGpu>::uninit()));
+                let info = ProbeInfo {
+                    vendor: 0x10de,
+                    device,
+                    subvendor: 0x10de,
+                    subdevice: 0,
+                    boot0,
+                    boot1: 0,
+                    boot42: boot_family,
+                };
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        storage.cast(),
+                        storage.cast(),
+                        Some(fixture_gpu_owner_destroy),
+                        Some(fixture_gpu_owner_retry),
+                        Some(fixture_gpu_owner_lock),
+                        Some(fixture_gpu_owner_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gpu::nv_rs_gpu_set_probe_identity(storage.cast(), 0, 1, 0, 0, flags),
+                    0
+                );
+                Self {
+                    pci,
+                    raw: storage.cast(),
+                }
+            }
+        }
+
+        fn lease(&self) -> GpuLease {
+            // SAFETY: `self.raw` remains prepared and pinned for the lifetime of `GpuFixture`.
+            unsafe { GpuLease::acquire_pinned(self.raw) }.expect("acquire_pinned should succeed")
+        }
+
+        fn mark_removed(&self) {
+            // SAFETY: Marks the fixture's `KernelGpu` removed via lock-free atomic flag.
+            unsafe { gpu::nv_rs_gpu_mark_removed(self.raw) };
+        }
+    }
+
+    impl Drop for GpuFixture {
+        fn drop(&mut self) {
+            // SAFETY: Every lease has been released before dropping `GpuFixture`; unprepares the
+            // mock `KernelGpu`, frees its boxed storage, and closes the mock PCI handle.
+            unsafe {
+                gpu::nv_rs_gpu_mark_removed(self.raw);
+                fixture_pci_remove(self.pci);
+                gpu::nv_rs_gpu_release_driver(self.raw);
+                let rc = fixture_pci_close(self.pci);
+                if rc == 0 {
+                    drop(Box::from_raw(self.raw.cast::<MaybeUninit<KernelGpu>>()));
+                } else if !std::thread::panicking() {
+                    panic!("fixture_pci_close failed with {rc}");
+                }
+            }
+        }
+    }
+
+    fn sample_program() -> Program<'static> {
+        Program {
+            code: &[0x11, 0x22, 0x33, 0x44],
+            constants: &[0x55, 0x66, 0x77, 0x88],
+            output_initial: &[0xaa, 0xbb, 0xcc, 0xdd],
+            qmd: &[0xde, 0xad, 0xbe, 0xef],
+        }
+    }
+
+    #[test]
+    fn layout_validates_alignment_2mib_window_and_40bit_completion_bounds() {
+        assert!(Layout::from_base(0).is_err());
+        assert!(Layout::from_base(0x1001).is_err());
+        // Crosses the 2 MiB window boundary (0x1fa000 + 7 * 4096 == 0x201000 > 0x200000).
+        assert!(Layout::from_base(0x001f_a000).is_err());
+        // Completion VA (base + 4 * 4096) reaches 1 << 40.
+        assert!(Layout::from_base((1u64 << 40) - PAGE * 4).is_err());
+        assert!(Layout::from_base(u64::MAX - 0xfff).is_err());
+
+        let layout = Layout::from_base(0x0010_0000).expect("valid aligned base");
+        assert_eq!(layout.limit(), 0x0020_0000);
+        assert_eq!(layout.address(Role::Code), 0x0010_0000);
+        assert_eq!(layout.address(Role::Constants), 0x0010_1000);
+        assert_eq!(layout.address(Role::Output), 0x0010_2000);
+        assert_eq!(layout.address(Role::Qmd), 0x0010_3000);
+        assert_eq!(layout.address(Role::Completion), 0x0010_4000);
+        assert_eq!(layout.address(Role::Pushbuffer), 0x0010_5000);
+        assert_eq!(layout.address(Role::Gpfifo), 0x0010_6000);
+
+        // Highest base where Completion stays below 1 << 40 and all 7 pages fit within 2 MiB.
+        let top_base = ((1u64 << 40) - (1u64 << 21)) + 0x1000;
+        let top = Layout::from_base(top_base).expect("base within 40-bit completion bound");
+        assert_eq!(top.address(Role::Completion), top_base + PAGE * 4);
+        assert!(top.address(Role::Completion) < (1u64 << 40));
+    }
+
+    #[test]
+    fn prepare_rejects_context_alloc_input_device_profile_and_partial_dma_errors() {
+        let _reset = FixtureReset::new();
+        // SAFETY: Enables mock BAR0 MMIO backing for GPU register queries.
+        unsafe { fixture_mmio_enable() };
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, 0);
+        let gv100_vf = GpuFixture::new(0x1400_0000, 0x1db5, 1);
+        let layout = Layout::from_base(0x0010_0000).unwrap();
+
+        // Non-process context returns Err(-11) with no workspace allocated and GPU lease returned.
+        // SAFETY: Simulates non-process context.
+        unsafe { fixture_event_process(false) };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle; exercises non-process rejection.
+        let err =
+            match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, sample_program()) } {
+                Ok(_) => panic!("non-process context must fail"),
+                Err(e) => e,
+            };
+        assert_eq!(err.error, Error::Gpu(-11));
+        assert!(err.owner.is_none());
+        assert!(err.gpu.is_some());
+        drop(err.gpu);
+        // SAFETY: Restores process context and simulates workspace alloc OOM.
+        unsafe {
+            fixture_event_process(true);
+            fixture_fault_cpu_fail_alloc(true);
+        }
+        // SAFETY: Valid mock GV100 lease and matching PCI handle; exercises workspace alloc OOM.
+        let err =
+            match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, sample_program()) } {
+                Ok(_) => panic!("workspace alloc failure must fail"),
+                Err(e) => e,
+            };
+        assert_eq!(err.error, Error::Gpu(-12));
+        assert!(err.owner.is_none());
+        assert!(err.gpu.is_some());
+        drop(err.gpu);
+        // SAFETY: Restores CPU allocator.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+
+        // Empty code and oversized buffer are rejected as Error::Input with owner in Phase::Failed.
+        let empty = Program {
+            code: &[],
+            ..sample_program()
+        };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let err = match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, empty) } {
+            Ok(_) => panic!("empty code must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Input);
+        assert!(err.gpu.is_none());
+        let mut failed_owner = err.owner.expect("failed prepare retains owner");
+        assert_eq!(failed_owner.phase(), Ok(Phase::Failed));
+        assert_eq!(failed_owner.close(), Ok(()));
+
+        let oversized_buf = [0u8; 4097];
+        let oversized = Program {
+            qmd: &oversized_buf,
+            ..sample_program()
+        };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let err = match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, oversized) } {
+            Ok(_) => panic!("oversized QMD must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Input);
+        let mut failed_owner = err.owner.unwrap();
+        assert_eq!(failed_owner.close(), Ok(()));
+
+        // Foreign PCI handle returns Error::Gpu(-22).
+        // SAFETY: Deliberately passes a foreign PCI handle with GV100 lease to test mismatch.
+        let err = match unsafe {
+            SmallVm::prepare(gv100.lease(), gv100_vf.pci, layout, sample_program())
+        } {
+            Ok(_) => panic!("foreign PCI must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Gpu(-22));
+        assert_eq!(err.owner.unwrap().close(), Ok(()));
+
+        // VF profile (linux_is_virtfn == true) returns Error::Profile(NOT_SUPPORTED).
+        // SAFETY: Valid mock VF GV100 lease and matching PCI handle.
+        let err = match unsafe {
+            SmallVm::prepare(gv100_vf.lease(), gv100_vf.pci, layout, sample_program())
+        } {
+            Ok(_) => panic!("VF profile must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Profile(NvStatus::NOT_SUPPORTED));
+        assert_eq!(err.owner.unwrap().close(), Ok(()));
+
+        // Partial DMA failure on the 3rd buffer retains the first 2 buffers until explicit close().
+        // SAFETY: Injects failure on the 3rd DMA allocation.
+        unsafe { fixture_fail_nth_dma(3) };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let err =
+            match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, sample_program()) } {
+                Ok(_) => panic!("injected 3rd DMA failure must fail"),
+                Err(e) => e,
+            };
+        assert!(matches!(err.error, Error::Dma(_)));
+        let mut partial = err.owner.expect("partial DMA failure retains owner");
+        assert_eq!(partial.phase(), Ok(Phase::Failed));
+        // SAFETY: Verifies the 2 already-allocated DMA pages remain retained before close().
+        assert_eq!(unsafe { fixture_live_dma() }, 2);
+        assert_eq!(partial.close(), Ok(()));
+        // SAFETY: Confirms all DMA and workspace CPU allocations were cleanly released.
+        unsafe {
+            assert_eq!(fixture_live_dma(), 0);
+            assert_eq!(fixture_fault_cpu_live(), 0);
+        }
+    }
+
+    #[test]
+    fn lifecycle_covers_io_ramfc_freeze_completion_output_removal_thaw_and_close_retry() {
+        let _reset = FixtureReset::new();
+        // SAFETY: Enables mock BAR0 MMIO backing.
+        unsafe { fixture_mmio_enable() };
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, 0);
+        let gp106 = GpuFixture::new(0x1360_0000, 0x1c03, 0);
+        let gv_lease = gv100.lease();
+        let gp_lease = gp106.lease();
+        let layout = Layout::from_base(0x0010_0000).unwrap();
+
+        // SAFETY: Valid mock GV100 lease and matching PCI handle in process context.
+        let mut vm =
+            unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, sample_program()) }
+                .ok()
+                .expect("SmallVm::prepare should succeed on GV100");
+        assert_eq!(vm.phase(), Ok(Phase::Writable));
+        assert!(vm.matches_gpu(&gv_lease));
+        assert!(!vm.matches_gpu(&gp_lease));
+        let cloned_gpu = vm.gpu_reference().expect("gpu_reference");
+        assert!(cloned_gpu.same_owner(&gv_lease));
+        drop(cloned_gpu);
+
+        assert_eq!(vm.gpu_va(Role::Code), Ok(0x0010_0000));
+        assert_eq!(vm.gpu_va(Role::Completion), Ok(0x0010_4000));
+        let root_addr = vm.root_address().expect("root_address");
+        let inst_addr = vm.instance_address().expect("instance_address");
+        let comp_dma = vm.buffer_dma_address(Role::Completion).expect("comp_dma");
+        let out_dma = vm.buffer_dma_address(Role::Output).expect("out_dma");
+        assert!(root_addr != 0 && root_addr & 4095 == 0);
+        assert!(inst_addr != 0 && inst_addr & 4095 == 0);
+        assert!(comp_dma != 0 && comp_dma & 4095 == 0);
+        assert!(out_dma != 0 && out_dma & 4095 == 0);
+        assert_ne!(comp_dma, out_dma);
+
+        // Verify initial buffer payloads and zeroed tail bytes.
+        let mut code_readback = [0u8; 8];
+        assert_eq!(vm.read_buffer(Role::Code, 0, &mut code_readback), Ok(()));
+        assert_eq!(code_readback, [0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0]);
+
+        // Writing Constants succeeds; writing Completion is rejected.
+        assert_eq!(
+            vm.write_buffer(Role::Constants, 4, &[0x99, 0x88, 0x77, 0x66]),
+            Ok(())
+        );
+        let mut const_readback = [0u8; 8];
+        assert_eq!(
+            vm.read_buffer(Role::Constants, 0, &mut const_readback),
+            Ok(())
+        );
+        assert_eq!(
+            const_readback,
+            [0x55, 0x66, 0x77, 0x88, 0x99, 0x88, 0x77, 0x66]
+        );
+        assert_eq!(
+            vm.write_buffer(Role::Completion, 0, &[1, 2, 3, 4]),
+            Err(Error::State)
+        );
+
+        // Inspect page-table walks for RO Code and RW Output buffers.
+        let code_walk = vm.inspect_mapping(Role::Code).expect("inspect Code");
+        let out_walk = vm.inspect_mapping(Role::Output).expect("inspect Output");
+        assert_ne!(code_walk[4], 0);
+        assert_ne!(out_walk[4], 0);
+        assert_ne!(code_walk[4], out_walk[4]);
+
+        // Verify commit_ramfc rejects unaligned and VM-owned offsets, and commits valid words.
+        assert_eq!(
+            vm.commit_ramfc(&[Word {
+                offset: 0x212,
+                value: 1,
+            }]),
+            Err(Error::Input)
+        );
+        assert_eq!(
+            vm.commit_ramfc(&[Word {
+                offset: 0x200,
+                value: 1,
+            }]),
+            Err(Error::Input)
+        );
+        assert_eq!(
+            vm.commit_ramfc(&[Word {
+                offset: 0x21c,
+                value: 1,
+            }]),
+            Err(Error::Input)
+        );
+        assert_eq!(
+            vm.commit_ramfc(&[
+                Word {
+                    offset: 0x220,
+                    value: 0x1234_5678,
+                },
+                Word {
+                    offset: 0x224,
+                    value: 0x9abc_def0,
+                },
+            ]),
+            Ok(())
+        );
+        let mut inst_bytes = [0u8; 8];
+        assert_eq!(vm.read_instance(0x220, &mut inst_bytes), Ok(()));
+        assert_eq!(nv_rs_core::le::idx::u32(&inst_bytes, 0), 0x1234_5678);
+        assert_eq!(nv_rs_core::le::idx::u32(&inst_bytes, 4), 0x9abc_def0);
+
+        // Unfrozen VM rejects completion_word and output_word_after_release.
+        // SAFETY: Exercises unfrozen state guards.
+        unsafe {
+            assert_eq!(vm.completion_word(0xfeed_cafe), Err(Error::State));
+            assert_eq!(
+                vm.output_word_after_release(0xfeed_cafe, 0),
+                Err(Error::State)
+            );
+        }
+
+        // Freeze pins buffers, root tables, and instance block, and blocks writable operations.
+        assert_eq!(vm.freeze(), Ok(()));
+        assert_eq!(vm.phase(), Ok(Phase::Frozen));
+        assert_eq!(vm.freeze(), Err(Error::State));
+        assert_eq!(vm.inspect_mapping(Role::Code), Err(Error::State));
+        assert_eq!(vm.read_instance(0x220, &mut inst_bytes), Err(Error::State));
+        assert_eq!(
+            vm.commit_ramfc(&[Word {
+                offset: 0x220,
+                value: 0,
+            }]),
+            Err(Error::State)
+        );
+        assert_eq!(
+            vm.write_buffer(Role::Constants, 0, &[0; 4]),
+            Err(Error::State)
+        );
+        assert_eq!(
+            vm.read_buffer(Role::Constants, 0, &mut const_readback),
+            Err(Error::State)
+        );
+        assert_eq!(vm.close(), Err(Error::State));
+
+        // Frozen completion_word / output_word_after_release protocol.
+        // SAFETY: VM is frozen; host mock produces device output and release words directly.
+        unsafe {
+            assert_eq!(vm.completion_word(0), Err(Error::State));
+            assert_eq!(vm.completion_word(0xfeed_cafe), Ok(0));
+            assert_eq!(
+                vm.output_word_after_release(0xfeed_cafe, 3),
+                Err(Error::State)
+            );
+            assert_eq!(fixture_small_vm_produce(out_dma, 3, 0xdead_beef), 0);
+            assert_eq!(fixture_small_vm_produce(comp_dma, 0, 0xfeed_cafe), 0);
+            assert_eq!(vm.completion_word(0xfeed_cafe), Ok(0xfeed_cafe));
+            assert_eq!(
+                vm.output_word_after_release(0xfeed_cafe, 3),
+                Ok(0xdead_beef)
+            );
+            assert_eq!(
+                vm.output_word_after_release(0xfeed_cafe, 1024),
+                Err(Error::State)
+            );
+            assert_eq!(vm.output_word_after_release(0, 3), Err(Error::State));
+            assert_eq!(vm.output_word_after_release(0x1234, 3), Err(Error::State));
+        }
+
+        // Removing the GPU rejects frozen device-word reads with Error::Gpu(-19).
+        gv100.mark_removed();
+        // SAFETY: Exercises removed-GPU rejection on frozen completion and output reads.
+        unsafe {
+            assert_eq!(vm.completion_word(0xfeed_cafe), Err(Error::Gpu(-19)));
+            assert_eq!(
+                vm.output_word_after_release(0xfeed_cafe, 3),
+                Err(Error::Gpu(-19))
+            );
+        }
+
+        // Thaw unpins everything, restores Phase::Writable, and re-blocks frozen read methods.
+        // SAFETY: No GPU hardware consumer exists in host mock.
+        assert_eq!(unsafe { vm.thaw_after_gpu_quiescence() }, Ok(()));
+        assert_eq!(vm.phase(), Ok(Phase::Writable));
+        // SAFETY: Verifies thawed VM rejects completion/output reads again.
+        unsafe {
+            assert_eq!(vm.completion_word(0xfeed_cafe), Err(Error::State));
+            assert_eq!(
+                vm.output_word_after_release(0xfeed_cafe, 3),
+                Err(Error::State)
+            );
+        }
+        assert_eq!(vm.read_buffer(Role::Code, 0, &mut code_readback), Ok(()));
+
+        // Close retry: failed workspace free retains workspace + GPU lease; retry completes cleanly.
+        // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert!(matches!(vm.close(), Err(Error::Gpu(_))));
+        assert!(vm.matches_gpu(&gv_lease));
+        // SAFETY: Confirms workspace CPU allocation is retained until retry succeeds.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        assert_eq!(vm.close(), Ok(()));
+        assert!(!vm.matches_gpu(&gv_lease));
+        assert_eq!(vm.close(), Ok(()));
+        // SAFETY: Confirms zero leaked DMA or workspace CPU allocations.
+        unsafe {
+            assert_eq!(fixture_live_dma(), 0);
+            assert_eq!(fixture_fault_cpu_live(), 0);
+        }
+    }
+}
