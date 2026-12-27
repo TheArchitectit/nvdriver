@@ -411,15 +411,21 @@ mod tests {
 
         let mut gpu_a = MockGpu::new(0x41);
         let gpu_b = MockGpu::new(0x42);
-        let mut sentinel = Key {
+        let sentinel_before = Key {
             index: 7,
-            reserved: 0,
+            reserved: 0x55aa_1234,
             generation: 99,
         };
-        let raw_buf = [0u8; 32];
-        // Build an intentionally misaligned pointer inside `raw_buf` without dereferencing it.
-        let unaligned_key_mut = raw_buf.as_ptr().wrapping_add(1).cast_mut().cast::<Key>();
-        let unaligned_key_const = raw_buf.as_ptr().wrapping_add(1).cast::<Key>();
+        let mut sentinel = sentinel_before;
+        let mut aligned_buf = [Key::invalid(); 2];
+        // Offset a `Key`-aligned mutable buffer by one byte so both pointers are guaranteed misaligned.
+        let unaligned_key_mut = aligned_buf
+            .as_mut_ptr()
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast::<Key>();
+        let unaligned_key_const = unaligned_key_mut.cast_const();
+        assert!(!unaligned_key_mut.is_aligned());
 
         // SAFETY: Exercises null/misaligned pointer rejection paths; invalid pointers are never dereferenced.
         unsafe {
@@ -444,8 +450,7 @@ mod tests {
                 nv_rs_gpu_registry_publish(gpu_a.gpu_ptr(), gpu_b.pci, &mut sentinel),
                 -18
             );
-            assert_eq!(sentinel.index(), 7);
-            assert_eq!(sentinel.generation(), 99);
+            assert_eq!(sentinel, sentinel_before);
 
             // Retire pointer/key validation.
             assert_eq!(nv_rs_gpu_registry_retire(ptr::null_mut(), &sentinel), -22);
@@ -456,8 +461,18 @@ mod tests {
             );
             let invalid = Key::invalid();
             assert_eq!(nv_rs_gpu_registry_retire(gpu_a.gpu_ptr(), &invalid), -22);
+            // Non-zero reserved field is rejected with -22.
+            assert_eq!(nv_rs_gpu_registry_retire(gpu_a.gpu_ptr(), &sentinel), -22);
             // Valid-looking key for unpublished slot returns -19.
-            assert_eq!(nv_rs_gpu_registry_retire(gpu_a.gpu_ptr(), &sentinel), -19);
+            let unpublished = Key {
+                index: 7,
+                reserved: 0,
+                generation: 99,
+            };
+            assert_eq!(
+                nv_rs_gpu_registry_retire(gpu_a.gpu_ptr(), &unpublished),
+                -19
+            );
         }
     }
 
@@ -474,17 +489,18 @@ mod tests {
         assert!(key_a.generation() > 0);
 
         // Duplicate publish of the same GPU returns -17 and preserves `out`.
-        let mut dup_out = Key {
+        let dup_before = Key {
             index: 3,
-            reserved: 0,
+            reserved: 0x1122_3344,
             generation: 123,
         };
+        let mut dup_out = dup_before;
         // SAFETY: `gpu_a` and `dup_out` are valid aligned pointers; duplicate publish fails with -17.
         assert_eq!(
             unsafe { nv_rs_gpu_registry_publish(gpu_a.gpu_ptr(), gpu_a.pci, &mut dup_out) },
             -17
         );
-        assert_eq!(dup_out.generation(), 123);
+        assert_eq!(dup_out, dup_before);
 
         // Lookups find the published slot and generation.
         assert_eq!(keys()[key_a.index() as usize], Some(key_a));
