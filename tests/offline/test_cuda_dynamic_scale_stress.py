@@ -8,11 +8,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools" / "cuda_dynamic_scale_stress.c"
+sys.path.insert(0, str(ROOT / "tests" / "vm"))
+from cc_helper import cc_cmd  # noqa: E402
+
+CC_CMD = cc_cmd()
 
 STUB_C = r"""
 #define _GNU_SOURCE
@@ -44,6 +49,11 @@ static int env_int(const char *name) {
     return (v && *v) ? atoi(v) : 0;
 }
 
+#define MAX_CTX_TRACK 256
+static CUcontext g_ctx_alive[MAX_CTX_TRACK];
+static int g_ctx_live = 0;
+static int g_ctx_invalid_d = 0;
+
 static int g_ctx_c = 0, g_ctx_d = 0;
 static int g_mod_c = 0, g_mod_d = 0;
 static int g_mem_c = 0, g_mem_d = 0;
@@ -66,11 +76,23 @@ CUresult cuDeviceGetAttribute(int *val, int attr, CUdevice dev) {
 CUresult cuCtxCreate_v2(CUcontext *ctx, unsigned int flags, CUdevice dev) {
     (void)flags; (void)dev;
     g_last_ctx_failed = 0;
-    *ctx = (CUcontext)(uintptr_t)(0x1000 + (++g_ctx_c));
+    CUcontext h = (CUcontext)(uintptr_t)(0x1000 + (++g_ctx_c));
+    if (g_ctx_live < MAX_CTX_TRACK) {
+        g_ctx_alive[g_ctx_live++] = h;
+    }
+    *ctx = h;
     return 0;
 }
 CUresult cuCtxDestroy_v2(CUcontext ctx) {
-    (void)ctx;
+    int found = 0;
+    for (int i = 0; i < g_ctx_live; i++) {
+        if (g_ctx_alive[i] == ctx) {
+            g_ctx_alive[i] = g_ctx_alive[--g_ctx_live];
+            found = 1;
+            break;
+        }
+    }
+    if (!found) g_ctx_invalid_d++;
     g_ctx_d++;
     int at = env_int("FAIL_CTX_DESTROY_AT");
     if (at && g_ctx_d == at) return 700;
@@ -183,9 +205,10 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned
 
 __attribute__((destructor))
 static void dump_counters(void) {
-    fprintf(stderr, "STUB_COUNTERS ctx=%d/%d mod=%d/%d mem=%d/%d stream=%d/%d ev=%d/%d bad_after_ctx=%d/0\n",
+    fprintf(stderr, "STUB_COUNTERS ctx=%d/%d mod=%d/%d mem=%d/%d stream=%d/%d ev=%d/%d bad_after_ctx=%d/0 live_ctx=%d/0 invalid_ctx_d=%d/0\n",
             g_ctx_c, g_ctx_d, g_mod_c, g_mod_d, g_mem_c, g_mem_d,
-            g_stream_c, g_stream_d, g_ev_c, g_ev_d, g_bad_op_after_ctx_fail);
+            g_stream_c, g_stream_d, g_ev_c, g_ev_d, g_bad_op_after_ctx_fail,
+            g_ctx_live, g_ctx_invalid_d);
 }
 """
 
@@ -194,10 +217,9 @@ def _build_probe(tmpdir: Path) -> Path:
     stub = tmpdir / "stub.c"
     exe = tmpdir / "cuda_dynamic_scale_stress"
     stub.write_text(STUB_C, encoding="utf-8")
-    cc = os.environ.get("CC", "cc")
     subprocess.run(
         [
-            cc,
+            *CC_CMD,
             "-O2",
             "-Wall",
             "-Wextra",
@@ -219,7 +241,7 @@ def _build_probe(tmpdir: Path) -> Path:
     return exe
 
 
-@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+@unittest.skipUnless(bool(CC_CMD) and shutil.which(CC_CMD[0]) is not None, "needs a C compiler")
 class CudaDynamicScaleStressTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
