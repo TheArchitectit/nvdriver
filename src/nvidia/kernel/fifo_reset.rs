@@ -267,20 +267,33 @@ mod tests {
         bus_errors: Vec<(u32, u32, bool)>,
         fail_delay: Option<NvStatus>,
         fail_closes: u32,
+        close_calls: std::rc::Rc<core::cell::Cell<u32>>,
         closed: bool,
     }
 
     impl MockDeps {
-        fn new(expected: GpuLease, bus_mask: u32) -> Self {
-            Self {
+        fn new(expected: GpuLease, bus_mask: u32) -> (Self, std::rc::Rc<core::cell::Cell<u32>>) {
+            let close_calls = std::rc::Rc::new(core::cell::Cell::new(0));
+            let deps = Self {
                 expected,
                 bus_mask,
                 fifo_events: Vec::new(),
                 bus_errors: Vec::new(),
                 fail_delay: None,
                 fail_closes: 0,
+                close_calls: close_calls.clone(),
                 closed: false,
-            }
+            };
+            (deps, close_calls)
+        }
+    }
+
+    fn new_domain4(gpu: &GpuFixture, deps: MockDeps) -> Domain4<MockDeps> {
+        // SAFETY: Single-threaded host unit test owns the mock GV100 GPU lease and matching
+        // in-memory `MockDeps` with no concurrent register I/O or reset holders.
+        match unsafe { Domain4::new(gpu.lease(), deps) } {
+            Ok(owner) => owner,
+            Err(f) => panic!("Domain4::new failed: {:?}", f.error),
         }
     }
 
@@ -319,6 +332,7 @@ mod tests {
             self.bus_mask
         }
         fn close(&mut self) -> Result<(), NvStatus> {
+            self.close_calls.set(self.close_calls.get() + 1);
             if self.fail_closes > 0 {
                 self.fail_closes -= 1;
                 return Err(NvStatus(0x3f));
@@ -331,9 +345,11 @@ mod tests {
     #[test]
     fn domain4_rejects_non_gv100_and_foreign_dependencies_while_retaining_owner() {
         let gp106 = GpuFixture::new(0x1360_0000, 0x1c03, true);
-        let deps = MockDeps::new(gp106.lease(), 0x100);
-        // SAFETY: Test verifies constructor error retention on non-GV100 identity.
-        let mut failed = match unsafe { Domain4::new(gp106.lease(), deps) } {
+        let (deps, _) = MockDeps::new(gp106.lease(), 0x100);
+        // SAFETY: Single-threaded host unit test owns the mock GP106 lease and in-memory
+        // dependencies; `Domain4::new` checks GPU identity before mutating hardware state.
+        let res = unsafe { Domain4::new(gp106.lease(), deps) };
+        let mut failed = match res {
             Ok(_) => panic!("GP106 must be rejected"),
             Err(f) => f,
         };
@@ -341,9 +357,11 @@ mod tests {
         assert_eq!(failed.owner.close(), Ok(()));
 
         let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, false);
-        let foreign_deps = MockDeps::new(gp106.lease(), 0x100);
-        // SAFETY: Test verifies constructor rejects mismatched dependency GPU identity.
-        let mut failed = match unsafe { Domain4::new(gv100.lease(), foreign_deps) } {
+        let (foreign_deps, _) = MockDeps::new(gp106.lease(), 0x100);
+        // SAFETY: Single-threaded host unit test owns both mock leases; `Domain4::new` checks
+        // dependency ownership before mutating hardware state.
+        let res = unsafe { Domain4::new(gv100.lease(), foreign_deps) };
+        let mut failed = match res {
             Ok(_) => panic!("foreign dependencies must be rejected"),
             Err(f) => f,
         };
@@ -356,7 +374,7 @@ mod tests {
         let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
         let other = GpuFixture::new(0x1400_0000, 0x1db5, false);
 
-        // SAFETY: Single-threaded MMIO mock setup for GV100 domain-4 reset registers.
+        // SAFETY: Single-threaded host unit test owns `gv100.pci` and the mock MMIO fixture.
         unsafe {
             assert_eq!(nv_rs_pci_bus_master(gv100.pci, true), 0);
             fixture_mmio_set(0x200, 0x0000_1101);
@@ -367,44 +385,39 @@ mod tests {
             fixture_mmio_set(0x88714, 0x0000_0801);
         }
 
-        let mut deps = MockDeps::new(gv100.lease(), 0x100);
+        let (mut deps, close_calls) = MockDeps::new(gv100.lease(), 0x100);
         deps.fail_closes = 1;
-        // SAFETY: Test owns mock GV100 GPU and matching in-memory dependencies.
-        let mut owner = match unsafe { Domain4::new(gv100.lease(), deps) } {
-            Ok(owner) => owner,
-            Err(f) => panic!("Domain4::new failed: {:?}", f.error),
-        };
+        let mut owner = new_domain4(&gv100, deps);
         assert_eq!(owner.state().phase, Phase::New);
 
         // Foreign operation guard is rejected without advancing phase.
         let other_lease = other.lease();
-        // SAFETY: Test owns `other_lease` exclusively in sleepable context.
+        // SAFETY: Single-threaded test acquires `other_lease`'s register lock in sleepable context.
         let mut other_op = unsafe { other_lease.lock_register_io().unwrap() };
-        // SAFETY: Exercises foreign-guard rejection on `execute`.
-        assert_eq!(
-            unsafe { owner.execute(&mut other_op) },
-            Err(Error::ForeignGpu)
-        );
+        // SAFETY: Single-threaded test holds `other_op` exclusively; `execute` checks GPU identity
+        // before touching any registers.
+        let foreign_exec = unsafe { owner.execute(&mut other_op) };
+        assert_eq!(foreign_exec, Err(Error::ForeignGpu));
         assert_eq!(owner.state().phase, Phase::New);
         drop(other_op);
         drop(other_lease);
 
         let lease = gv100.lease();
-        // SAFETY: Test owns `lease` exclusively in sleepable context.
+        // SAFETY: Single-threaded test acquires `lease`'s register lock in sleepable context.
         let mut op = unsafe { lease.lock_register_io().unwrap() };
-        // SAFETY: Single-threaded test holds exclusive mock GPU operation guard.
-        assert_eq!(unsafe { owner.execute(&mut op) }, Ok(()));
+        // SAFETY: Single-threaded test holds `op` exclusively with no concurrent GPU reset or DMA.
+        let exec = unsafe { owner.execute(&mut op) };
+        assert_eq!(exec, Ok(()));
         assert_eq!(owner.state().phase, Phase::Complete);
         // `restore_after_quiescence` only applies to `Phase::Failed`.
-        assert_eq!(
-            // SAFETY: Verifies non-Failed state guard.
-            unsafe { owner.restore_after_quiescence(&mut op) },
-            Err(Error::State)
-        );
+        // SAFETY: Single-threaded test holds `op` exclusively with no concurrent GPU activity;
+        // `restore_after_quiescence` validates `Phase::Failed` before writing registers.
+        let restore_completed = unsafe { owner.restore_after_quiescence(&mut op) };
+        assert_eq!(restore_completed, Err(Error::State));
         drop(op);
         drop(lease);
 
-        // SAFETY: Reads back single-threaded MMIO mock registers after completed reset.
+        // SAFETY: Single-threaded host unit test reads back mock MMIO state after `op` is dropped.
         unsafe {
             assert_eq!(fixture_mmio_get(0x88004), 0x0000_0004);
             assert_eq!(fixture_mmio_get(0x200), 0x0000_1101);
@@ -413,10 +426,14 @@ mod tests {
             assert_eq!(fixture_mmio_get(0x88714), 0x0000_08cf);
         }
 
-        // First close fails in dependencies::close; owner stays retained until retry succeeds.
+        // First close fails in dependencies::close; owner stays retained until retry succeeds,
+        // and a subsequent close is a no-op that does not call `MockDeps::close` again.
         assert_eq!(owner.close(), Err(Error::Executed(NvStatus(0x3f))));
+        assert_eq!(close_calls.get(), 1);
         assert_eq!(owner.close(), Ok(()));
+        assert_eq!(close_calls.get(), 2);
         assert_eq!(owner.close(), Ok(()));
+        assert_eq!(close_calls.get(), 2);
     }
 
     #[test]
@@ -424,64 +441,67 @@ mod tests {
         let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
         let other = GpuFixture::new(0x1400_0000, 0x1db5, false);
 
-        // SAFETY: Single-threaded MMIO mock setup with distinctive PMC and command values.
+        // SAFETY: Single-threaded host unit test owns `gv100.pci` and the mock MMIO fixture.
         unsafe {
             assert_eq!(nv_rs_pci_bus_master(gv100.pci, true), 0);
             fixture_mmio_set(0x200, 0x0000_0301);
         }
 
-        let mut deps = MockDeps::new(gv100.lease(), 0x20);
+        let (mut deps, close_calls) = MockDeps::new(gv100.lease(), 0x20);
         deps.fail_delay = Some(NvStatus(0x65));
-        // SAFETY: Test owns mock GV100 GPU and matching in-memory dependencies.
-        let mut owner = match unsafe { Domain4::new(gv100.lease(), deps) } {
-            Ok(owner) => owner,
-            Err(f) => panic!("Domain4::new failed: {:?}", f.error),
-        };
+        let mut owner = new_domain4(&gv100, deps);
 
         let lease = gv100.lease();
-        // SAFETY: Test owns `lease` exclusively in sleepable context.
+        // SAFETY: Single-threaded test acquires `lease`'s register lock in sleepable context.
         let mut op = unsafe { lease.lock_register_io().unwrap() };
-        // SAFETY: Exercises mid-reset failure path after PMC/command disable writes.
-        assert_eq!(
-            unsafe { owner.execute(&mut op) },
-            Err(Error::Executed(NvStatus(0x65)))
-        );
+        // SAFETY: Single-threaded test holds `op` exclusively with no concurrent GPU reset or DMA.
+        let exec = unsafe { owner.execute(&mut op) };
+        assert_eq!(exec, Err(Error::Executed(NvStatus(0x65))));
         assert_eq!(owner.state().phase, Phase::Failed);
         assert_eq!(owner.state().saved_command, Some(0x0000_0004));
         assert_eq!(owner.state().saved_pmc, Some(0x0000_0301));
         assert_eq!(owner.state().fifo_enabled, Some(false));
         drop(op);
 
+        // Verify failed reset actually cleared PMC/command bits before recovery restores them.
+        // SAFETY: Single-threaded host unit test reads back mock MMIO state while no op is active.
+        unsafe {
+            assert_ne!(fixture_mmio_get(0x200), 0x0000_0301);
+            assert_ne!(fixture_mmio_get(0x88004), 0x0000_0004);
+        }
+
         // Failed reset cannot close before explicit recovery.
         assert_eq!(owner.close(), Err(Error::State));
+        assert_eq!(close_calls.get(), 0);
 
         // Foreign guard rejected on restore_after_quiescence.
         let other_lease = other.lease();
-        // SAFETY: Test owns `other_lease` exclusively in sleepable context.
+        // SAFETY: Single-threaded test acquires `other_lease`'s register lock in sleepable context.
         let mut other_op = unsafe { other_lease.lock_register_io().unwrap() };
-        assert_eq!(
-            // SAFETY: Verifies foreign-guard rejection during recovery.
-            unsafe { owner.restore_after_quiescence(&mut other_op) },
-            Err(Error::ForeignGpu)
-        );
+        // SAFETY: Single-threaded test holds `other_op` exclusively; `restore_after_quiescence`
+        // validates GPU identity before writing any registers.
+        let foreign_restore = unsafe { owner.restore_after_quiescence(&mut other_op) };
+        assert_eq!(foreign_restore, Err(Error::ForeignGpu));
         drop(other_op);
         drop(other_lease);
 
         // Matching guard restores saved PMC/command registers and unlocks close.
-        // SAFETY: Test owns `lease` exclusively in sleepable context.
+        // SAFETY: Single-threaded test acquires `lease`'s register lock in sleepable context.
         let mut op = unsafe { lease.lock_register_io().unwrap() };
-        // SAFETY: Single-threaded mock recovery restores saved DWORDs.
-        assert_eq!(unsafe { owner.restore_after_quiescence(&mut op) }, Ok(()));
+        // SAFETY: Single-threaded test holds `op` exclusively with no concurrent GPU or DMA activity.
+        let restore = unsafe { owner.restore_after_quiescence(&mut op) };
+        assert_eq!(restore, Ok(()));
         assert_eq!(owner.state().phase, Phase::Recovered);
         assert_eq!(owner.state().fifo_enabled, Some(true));
         drop(op);
         drop(lease);
 
-        // SAFETY: Reads back single-threaded MMIO mock registers after recovery.
+        // SAFETY: Single-threaded host unit test reads back mock MMIO state after recovery.
         unsafe {
             assert_eq!(fixture_mmio_get(0x200), 0x0000_0301);
             assert_eq!(fixture_mmio_get(0x88004), 0x0000_0004);
         }
         assert_eq!(owner.close(), Ok(()));
+        assert_eq!(close_calls.get(), 1);
     }
 }
