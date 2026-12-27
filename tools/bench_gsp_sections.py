@@ -14,10 +14,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
-from _process_group import run_process_group  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_gsp_sections.rs'
+PROCESS_HELPER='tests/offline/_process_group.py'
 SRC='src/nvidia/src/gpu/gsp_image.rs'
 GIT_TIMEOUT=60
 CARGO_TIMEOUT=300
@@ -28,6 +28,10 @@ def validate_oracle(proof):
  if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) < 1024:
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 
+def run_process_group(cmd,**kwargs):
+ from _process_group import run_process_group as run, termination_as_exit
+ with termination_as_exit():
+  return run(cmd,termination_grace=0.25,**kwargs)
 def _run_cargo_build(cmd,cwd,timeout=CARGO_TIMEOUT):
  run_process_group(cmd,cwd=cwd,stdout=subprocess.DEVNULL,timeout=timeout,check=True)
 
@@ -105,7 +109,11 @@ def private_worktree(stack,path,revision):
  except BaseException as exc:
   # A failed checkout hook may already have registered this unique private
   # path. Without a recorded creation identity retain it for recovery.
-  if registered_worktree(path):
+  try:
+   registered=registered_worktree(path)
+  except (OSError,subprocess.CalledProcessError,subprocess.TimeoutExpired) as query_error:
+   raise RuntimeError(f'Cannot verify failed checkout registration; retain {path}: {query_error}') from exc
+  if registered:
    raise RuntimeError(f'failed checkout registered {path}; retain for recovery') from exc
   raise
  stack.callback(remove_owned_worktree,path,worktree_identity(path))
@@ -113,10 +121,13 @@ def private_worktree(stack,path,revision):
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cases=[]
  harness=git_blob(head,'tools/bench_gsp_sections.rs')
  script=git_blob(head,'tools/bench_gsp_sections.py')
  if script!=Path(__file__).read_bytes():raise ValueError('benchmark script differs from pinned HEAD')
+ process_helper=git_blob(head,PROCESS_HELPER)
+ if process_helper!=(ROOT/PROCESS_HELPER).read_bytes():raise ValueError('process helper differs from pinned HEAD')
+ cpu=min(os.sched_getaffinity(0))
  with private_workspace() as d:
   bins={};compilers={};source_hashes={};binary_hashes={}
   with ExitStack() as stack:
@@ -147,5 +158,5 @@ def main():
     for name in bins:
      x=sorted(v for p in pairs for v in p[name]);summary[name]={'median_ns':statistics.median(x),'p99_batch_mean_ns':x[(99*len(x)+99)//100-1]}
     cases.append({'sections':n,'extra_name_bytes':long,'pattern':pattern,'pairs':pairs,'summary':summary})
- print(json.dumps({'base':base,'candidate_head':head,'base_source_sha256':source_hashes['baseline'],'candidate_source_sha256':source_hashes['candidate'],'harness_sha256':sha(harness),'script_sha256':sha(script),'binary_sha256':binary_hashes,'cpu':cpu,'host':platform.platform(),'rustc':compilers['candidate'],'compilers':compilers,'oracle_comparisons':1024,'oracle_sha256':sha(proof['baseline']),'method':'actual ELF section lookup, synthetic valid and malformed fixtures, alternating paired processes, p99 batch means; no GPU measurements','cases':cases},indent=2))
+ print(json.dumps({'base':base,'candidate_head':head,'base_source_sha256':source_hashes['baseline'],'candidate_source_sha256':source_hashes['candidate'],'harness_sha256':sha(harness),'script_sha256':sha(script),'process_helper_sha256':sha(process_helper),'binary_sha256':binary_hashes,'cpu':cpu,'host':platform.platform(),'rustc':compilers['candidate'],'compilers':compilers,'oracle_comparisons':1024,'oracle_sha256':sha(proof['baseline']),'method':'actual ELF section lookup, synthetic valid and malformed fixtures, alternating paired processes, p99 batch means; no GPU measurements','cases':cases},indent=2))
 if __name__=='__main__':main()
