@@ -195,6 +195,59 @@ class GspOracleTests(unittest.TestCase):
             result["error"],
         )
 
+    def test_compile_and_probe_timeouts_fail_without_changing_record(self):
+        self.write_tree()
+        rc, _ = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0)
+        before = self.report.read_text(encoding="utf-8")
+
+        output = io.StringIO()
+        with (
+            patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
+            patch.object(
+                oracle.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["gcc"], timeout=oracle.COMPILE_TIMEOUT),
+            ) as mock_run,
+            patch.object(oracle.subprocess, "check_output") as mock_check_output,
+            contextlib.redirect_stdout(output),
+        ):
+            rc = oracle.main(report_path=self.report)
+        result = json.loads(output.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["passed"])
+        self.assertIn("cannot run C compiler", result["error"])
+        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), oracle.COMPILE_TIMEOUT)
+        self.assertIs(mock_run.call_args.kwargs.get("check"), False)
+        mock_check_output.assert_not_called()
+        self.assertEqual(self.report.read_text(encoding="utf-8"), before)
+
+        output = io.StringIO()
+        with (
+            patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
+            patch.object(
+                oracle.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0),
+            ) as mock_run,
+            patch.object(
+                oracle.subprocess,
+                "check_output",
+                side_effect=subprocess.TimeoutExpired(cmd=["probe"], timeout=oracle.PROBE_TIMEOUT),
+            ) as mock_check_output,
+            contextlib.redirect_stdout(output),
+        ):
+            rc = oracle.main(report_path=self.report)
+        result = json.loads(output.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["passed"])
+        self.assertIn("cannot read C probe result", result["error"])
+        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), oracle.COMPILE_TIMEOUT)
+        self.assertEqual(mock_check_output.call_args.kwargs.get("timeout"), oracle.PROBE_TIMEOUT)
+        self.assertEqual(self.report.read_text(encoding="utf-8"), before)
+
 
 if __name__ == "__main__":
     unittest.main()
