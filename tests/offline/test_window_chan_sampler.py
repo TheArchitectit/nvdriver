@@ -45,22 +45,42 @@ static int g_tick = 0;
 static char g_opened_path[128] = "";
 
 extern int __real_open(const char *path, int flags, ...);
-int __wrap_open(const char *path, int flags, ...) {
+extern int __real_open64(const char *path, int flags, ...);
+static int mock_open_common(int (*real_fn)(const char *, int, ...), const char *path, int flags, mode_t mode, int has_mode) {
     if (path && strncmp(path, "/sys/bus/pci/devices/", 21) == 0) {
         g_opens++;
         snprintf(g_opened_path, sizeof(g_opened_path), "%s", path);
         g_bar_fd = 900;
         return g_bar_fd;
     }
+    if (has_mode) {
+        return real_fn(path, flags, mode);
+    }
+    return real_fn(path, flags);
+}
+
+int __wrap_open(const char *path, int flags, ...) {
     mode_t mode = 0;
-    if (flags & 0100) {
+    int has_mode = (flags & 0100) != 0;
+    if (has_mode) {
         va_list ap;
         va_start(ap, flags);
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
-        return __real_open(path, flags, mode);
     }
-    return __real_open(path, flags);
+    return mock_open_common(__real_open, path, flags, mode, has_mode);
+}
+
+int __wrap_open64(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    int has_mode = (flags & 0100) != 0;
+    if (has_mode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    return mock_open_common(__real_open64, path, flags, mode, has_mode);
 }
 
 extern int __real_close(int fd);
@@ -82,9 +102,7 @@ int __wrap_fflush(FILE *stream) {
     return __real_fflush(stream);
 }
 
-extern void *__real_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
-void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
-    (void)addr; (void)prot; (void)flags; (void)fd; (void)off;
+static void *mock_mmap_common(size_t len) {
     if (env_int("FAIL_MMAP")) {
         errno = ENODEV;
         return MAP_FAILED;
@@ -101,6 +119,17 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
     g_bar[(0x690000UL + 2 * 0x1000 + 4) / 4] = 0x00000020u;
     g_mmaps++;
     return g_bar;
+}
+
+extern void *__real_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
+void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    (void)addr; (void)prot; (void)flags; (void)fd; (void)off;
+    return mock_mmap_common(len);
+}
+
+void *__wrap_mmap64(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
+    (void)addr; (void)prot; (void)flags; (void)fd; (void)off;
+    return mock_mmap_common(len);
 }
 
 extern int __real_munmap(void *addr, size_t len);
@@ -164,9 +193,11 @@ def _build_sampler(tmpdir: Path) -> Path:
             "-Wshadow",
             "-Werror",
             "-Wl,--wrap=open",
+            "-Wl,--wrap=open64",
             "-Wl,--wrap=close",
             "-Wl,--wrap=fflush",
             "-Wl,--wrap=mmap",
+            "-Wl,--wrap=mmap64",
             "-Wl,--wrap=munmap",
             "-Wl,--wrap=clock_gettime",
             str(SOURCE),
@@ -266,8 +297,8 @@ class WindowChanSamplerTests(unittest.TestCase):
         self.assertEqual(c["munmaps"], 0)
 
     def test_fflush_failure_exits_1_unmaps_and_closes_fd(self) -> None:
-        # Three sample lines each trigger a flush before the final flush.
-        for fail_at, expected_lines in ((1, 1), (4, 3)):
+        # Five sample lines (4 initial windows + 1 window-0 update) each flush before the final exit flush (6).
+        for fail_at, expected_lines in ((1, 1), (6, 5)):
             with self.subTest(fail_at=fail_at):
                 res = self._run("0000:01:00.0", "1", extra_env={"FAIL_FFLUSH_AT": str(fail_at)})
                 self.assertEqual(res.returncode, 1)
