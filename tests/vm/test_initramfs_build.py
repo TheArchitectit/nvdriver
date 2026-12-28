@@ -128,6 +128,45 @@ def _communicate_without_reap(proc, input_data, timeout, *, text_mode, encoding,
     return out, err
 
 
+def _thread_children():
+    """Return direct child PIDs owned by the current thread on Linux."""
+    try:
+        text = Path(f"/proc/{os.getpid()}/task/{threading.get_native_id()}/children").read_text(encoding="utf-8")
+    except OSError:
+        return frozenset()
+    return frozenset(int(tok) for tok in text.split() if tok.isdigit())
+
+
+class _UntrackedChild:
+    """Minimal Popen-like adapter so stop_group() can stop and reap a child interrupted before self.pid assignment."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.returncode = None
+
+    def wait(self, timeout=None):
+        if timeout is None:
+            try:
+                _, status = os.waitpid(self.pid, 0)
+            except ChildProcessError:
+                return self.returncode
+            self.returncode = os.waitstatus_to_exitcode(status)
+            return self.returncode
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                waited, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                return self.returncode
+            if waited == self.pid:
+                self.returncode = os.waitstatus_to_exitcode(status)
+                return self.returncode
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired([self.pid], timeout)
+            time.sleep(min(0.02, remaining))
+
+
 class _TrackedPopen(subprocess.Popen):
     """Record the Popen instance before spawning so BaseException cleanup can stop its group."""
 
@@ -150,6 +189,7 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
         kwargs["stdin"] = subprocess.PIPE
     if capture_output:
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    before_children = _thread_children()
     launched = []
     try:
         proc = _TrackedPopen(argv, start_new_session=True, _holder=launched, **kwargs)
@@ -165,6 +205,9 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
         proc = launched[0] if launched else None
         if proc is not None and getattr(proc, "pid", None) is not None:
             stop_group(proc)
+        else:
+            for pid in sorted(_thread_children() - before_children):
+                stop_group(_UntrackedChild(pid))
         raise
     finally:
         proc = launched[0] if launched else None
@@ -197,6 +240,21 @@ def _wait_leader_without_reap(pid, timeout):
         time.sleep(min(0.02, remaining))
 
 
+def _signal_group(pid, sig):
+    """Signal process group `pid`, falling back to `pid` directly if it has not reached setsid() yet."""
+    try:
+        os.killpg(pid, sig)
+        return True
+    except ProcessLookupError:
+        try:
+            os.kill(pid, sig)
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
 def _force_kill_group(proc):
     """Send SIGKILL to an owned process group and reap its leader with SIGINT masked."""
     old_mask = None
@@ -204,10 +262,7 @@ def _force_kill_group(proc):
         old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
         if proc.returncode is None and _wait_leader_without_reap(proc.pid, 0):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            _signal_group(proc.pid, signal.SIGKILL)
             try:
                 proc.wait(timeout=TERM_GRACE)
             except subprocess.TimeoutExpired:
@@ -225,16 +280,9 @@ def stop_group(proc):
     try:
         if not _wait_leader_without_reap(proc.pid, 0):
             return
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        else:
+        if _signal_group(proc.pid, signal.SIGTERM):
             if _wait_leader_without_reap(proc.pid, TERM_GRACE):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                _signal_group(proc.pid, signal.SIGKILL)
         try:
             proc.wait(timeout=TERM_GRACE)
         except subprocess.TimeoutExpired:
@@ -469,42 +517,54 @@ class ArchiveBuildTests(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
     def test_interrupt_during_popen_handoff_still_stops_group(self):
-        child_file = self.root / "handoff_child.pid"
         real_execute_child = _TrackedPopen._execute_child
-        pids = []
+        children_path = Path(f"/proc/{os.getpid()}/task/{threading.get_native_id()}/children")
+        cases = [("after_pid_published", False)]
+        if children_path.exists():
+            cases.append(("before_pid_published", True))
+        for case, clear_pid in cases:
+            with self.subTest(case=case):
+                child_file = self.root / f"handoff_{case}_child.pid"
+                pids = []
 
-        def execute_child_then_sigint(proc_self, *args, **kwargs):
-            real_execute_child(proc_self, *args, **kwargs)
-            deadline = time.monotonic() + 5.0
-            while not child_file.exists():
-                if time.monotonic() >= deadline:
-                    self.fail("descendant did not record its PID before handoff SIGINT")
-                time.sleep(0.01)
-            pids.append((proc_self.pid, int(child_file.read_text().strip())))
-            os.kill(os.getpid(), signal.SIGINT)
+                def execute_child_then_sigint(proc_self, *args, _child_file=child_file, _clear_pid=clear_pid, _pids=pids, **kwargs):
+                    real_execute_child(proc_self, *args, **kwargs)
+                    deadline = time.monotonic() + 5.0
+                    while not _child_file.exists():
+                        if time.monotonic() >= deadline:
+                            self.fail("descendant did not record its PID before handoff SIGINT")
+                        time.sleep(0.01)
+                    _pids.append((proc_self.pid, int(_child_file.read_text().strip())))
+                    if _clear_pid:
+                        # Simulate SIGINT landing after fork_exec returns but before self.pid/_child_created are stored.
+                        proc_self.pid = None
+                        proc_self._child_created = False
+                    os.kill(os.getpid(), signal.SIGINT)
 
-        prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
-        try:
-            with (
-                mock.patch.object(_TrackedPopen, "_execute_child", execute_child_then_sigint),
-                mock.patch(f"{__name__}.TERM_GRACE", 0.5),
-                self.assertRaises(KeyboardInterrupt),
-            ):
-                run(
-                    [
-                        "/bin/sh",
-                        "-c",
-                        f"(trap '' TERM; exec sleep 60) & echo $! > '{child_file}.tmp' && mv '{child_file}.tmp' '{child_file}'; wait",
-                    ],
-                    capture_output=True,
-                    timeout=10,
-                )
-        finally:
-            signal.signal(signal.SIGINT, prev_sigint)
-        self.assertEqual(len(pids), 1)
-        leader_pid, child_pid = pids[0]
-        self._assert_pid_stopped(leader_pid)
-        self._assert_pid_stopped(child_pid)
+                prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+                try:
+                    with (
+                        mock.patch.object(_TrackedPopen, "_execute_child", execute_child_then_sigint),
+                        mock.patch(f"{__name__}.TERM_GRACE", 0.5),
+                        self.assertRaises(KeyboardInterrupt),
+                    ):
+                        run(
+                            [
+                                "/bin/sh",
+                                "-c",
+                                f"(trap '' TERM; exec sleep 60) & echo $! > '{child_file}.tmp' && mv '{child_file}.tmp' '{child_file}'; wait",
+                            ],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                finally:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                self.assertEqual(len(pids), 1)
+                leader_pid, child_pid = pids[0]
+                self._assert_pid_stopped(leader_pid)
+                self._assert_pid_stopped(child_pid)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(leader_pid, os.WNOHANG)
 
     def test_unverified_module_preserves_previous_archive(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
