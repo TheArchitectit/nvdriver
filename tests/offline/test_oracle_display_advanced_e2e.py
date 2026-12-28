@@ -108,11 +108,11 @@ class OracleDisplayAdvancedE2eCleanupTests(unittest.TestCase):
             real_collect = mod._collect_unreaped
             received_timeouts: list[float] = []
 
-            def wait_ready_then_timeout(proc, cmd, timeout):
+            def wait_ready_then_timeout(proc, cmd, timeout, check_cancel):
                 received_timeouts.append(timeout)
                 _wait_pid_file(leader_pid_file)
                 _wait_pid_file(desc_pid_file)
-                return real_collect(proc, cmd, 0.05)
+                return real_collect(proc, cmd, 0.05, check_cancel)
 
             with (
                 mock.patch.object(mod, "_resolve_cargo", return_value=str(fake)),
@@ -128,6 +128,57 @@ class OracleDisplayAdvancedE2eCleanupTests(unittest.TestCase):
                 _wait_pid_gone(_wait_pid_file(desc_pid_file)),
                 "descendant ignoring SIGTERM with closed pipes must be killed by SIGKILL",
             )
+
+    def test_cancel_at_spawn_and_after_collection(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
+                mod = _load_mod()
+                directory = Path(tmp)
+                leader = directory / "leader.pid"
+                descendant = directory / "desc.pid"
+                fake = _write_fake_cargo_with_detached_descendant(
+                    directory, leader, descendant, leader_sleep=0.0
+                )
+                real_spawn = mod.subprocess.Popen
+                real_collect = mod._collect_unreaped
+
+                def spawn(*args, **kwargs):
+                    proc = real_spawn(*args, **kwargs)
+                    if sig == signal.SIGTERM:
+                        _wait_pid_file(descendant)
+                        os.kill(os.getpid(), sig)
+                    return proc
+
+                def collect(*args):
+                    result = real_collect(*args)
+                    _wait_pid_file(descendant)
+                    os.kill(os.getpid(), sig)
+                    return result
+
+                previous = signal.signal(sig, signal.SIG_DFL)
+                try:
+                    with (
+                        mock.patch.object(mod, "_resolve_cargo", return_value=str(fake)),
+                        mock.patch.object(mod.subprocess, "Popen", side_effect=spawn),
+                        mock.patch.object(mod, "_collect_unreaped", side_effect=collect),
+                        self.assertRaises(SystemExit if sig == signal.SIGTERM else KeyboardInterrupt),
+                    ):
+                        mod.check_e2e_boot_to_kms_rust()
+                    self.assertEqual(signal.getsignal(sig), signal.SIG_DFL)
+                finally:
+                    signal.signal(sig, previous)
+                self.assertTrue(_wait_pid_gone(_wait_pid_file(leader)))
+                self.assertTrue(_wait_pid_gone(_wait_pid_file(descendant)))
+
+    def test_lost_leader_prevents_escalation(self) -> None:
+        mod = _load_mod()
+        proc = mock.Mock(pid=123, returncode=None, stdout=None, stderr=None)
+        with (
+            mock.patch.object(os, "waitid", side_effect=[None, ChildProcessError(), ChildProcessError()]),
+            mock.patch.object(os, "killpg") as killpg,
+        ):
+            mod._terminate_process_group(proc)
+        killpg.assert_called_once_with(proc.pid, signal.SIGTERM)
 
     def test_real_sigint_kills_descendant_even_when_leader_exits_naturally(self) -> None:
         mod = _load_mod()
