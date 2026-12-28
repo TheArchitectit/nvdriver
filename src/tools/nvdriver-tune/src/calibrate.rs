@@ -189,13 +189,29 @@ impl LinuxBackend {
         let mut iter = events.into_iter();
         let mut fault_reason = None;
 
-        while let Some(ev) = iter.next() {
+        let mut cached_gpus: Option<Vec<DiscoveredGpu>> = None;
+
+        while let Some(mut ev) = iter.next() {
             let attributed_to_this = if let Some(ref ev_bdf) = ev.bdf {
                 if ev_bdf.contains('.') {
                     ev_bdf == bdf
                 } else {
-                    let gpus = self.discover_gpus();
-                    resolve_fault_bdf(&gpus, ev_bdf).is_some_and(|g| g.bdf == bdf)
+                    let gpus = cached_gpus.get_or_insert_with(|| self.discover_gpus());
+                    match resolve_fault_bdf(gpus, ev_bdf) {
+                        Some(g) => {
+                            let resolved_bdf = g.bdf.clone();
+                            let matches = resolved_bdf == bdf;
+                            // Bind the resolved hardware identity so queued events are never
+                            // re-resolved against a later GPU inventory.
+                            ev.bdf = Some(resolved_bdf);
+                            matches
+                        }
+                        None => {
+                            // Discard functionless events that cannot resolve uniquely when first
+                            // processed so they cannot match a remaining sibling later.
+                            continue;
+                        }
+                    }
                 }
             } else if let Some(ev_gid) = ev.gpu_id {
                 target_gpu_id.is_some_and(|gid| gid == ev_gid)
@@ -5316,5 +5332,94 @@ mod tests {
         let p4_pass2 = store4.profiles.get("dsn:0000000000001069").unwrap();
         assert_eq!(p4_pass2.pending_restore_hbm, None);
         assert_eq!(p4_pass2.pending_confirm_hbm_baseline, 65);
+    }
+
+    #[test]
+    fn check_gpu_fault_discards_ambiguous_and_binds_resolved_functionless_events() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nvdriver_tune_kmsg_resolve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sys_pci = tmp.join("sys_pci");
+        let proc_root = tmp.join("proc");
+        let driver_target = tmp.join("nvidia_rs");
+        fs::create_dir_all(&sys_pci).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&driver_target).unwrap();
+
+        let add_gpu = |bdf: &str| {
+            let dir = sys_pci.join(bdf);
+            fs::create_dir_all(&dir).unwrap();
+            symlink(&driver_target, dir.join("driver")).unwrap();
+            fs::write(dir.join("vendor"), "0x10de\n").unwrap();
+            fs::write(dir.join("device"), "0x1db4\n").unwrap();
+        };
+
+        add_gpu("0000:81:00.0");
+        add_gpu("0000:81:00.1");
+        add_gpu("0000:82:00.0");
+
+        let mut backend = LinuxBackend {
+            sys_pci_root: sys_pci.clone(),
+            proc_root,
+            params_dir: tmp.join("params"),
+            modprobe_dir: tmp.join("modprobe"),
+            dry_run: true,
+            hbm_probe_duration: Duration::from_millis(1),
+            sm_probe_duration: Duration::from_millis(1),
+            settle_duration: Duration::from_millis(1),
+            kmsg: None,
+            kmsg_open_err: None,
+            pending_kmsg: VecDeque::from([
+                // Ambiguous across .0 and .1: must be discarded on first processing.
+                FaultEvent {
+                    bdf: Some("0000:81:00".to_string()),
+                    gpu_id: None,
+                    kind: FaultKind::SmFault { xid: 13 },
+                    kmsg_ts_us: Some(1),
+                },
+                // Uniquely resolves to 0000:82:00.0: must remain queued with bound full BDF.
+                FaultEvent {
+                    bdf: Some("0000:82:00".to_string()),
+                    gpu_id: None,
+                    kind: FaultKind::SmFault { xid: 31 },
+                    kmsg_ts_us: Some(2),
+                },
+            ]),
+            my_pid: 1,
+        };
+
+        assert_eq!(
+            backend.check_gpu_fault("0000:81:00.0", ClockDomain::Gpc, true),
+            None
+        );
+        // Only the resolved event for 0000:82:00.0 remains queued, with its full BDF bound.
+        assert_eq!(backend.pending_kmsg.len(), 1);
+        assert_eq!(backend.pending_kmsg[0].bdf.as_deref(), Some("0000:82:00.0"));
+
+        // Even if sibling 0000:81:00.1 disappears later, the discarded ambiguous event cannot
+        // falsely attribute to 0000:81:00.0.
+        fs::remove_dir_all(sys_pci.join("0000:81:00.1")).unwrap();
+        assert_eq!(
+            backend.check_gpu_fault("0000:81:00.0", ClockDomain::Gpc, true),
+            None
+        );
+
+        // And the bound event still matches 0000:82:00.0 even if a sibling .1 appears later.
+        add_gpu("0000:82:00.1");
+        let reason = backend
+            .check_gpu_fault("0000:82:00.0", ClockDomain::Gpc, true)
+            .expect("bound event should still attribute to 0000:82:00.0");
+        assert!(reason.contains("31"), "unexpected reason: {reason}");
+        assert!(backend.pending_kmsg.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
