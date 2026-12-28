@@ -94,6 +94,11 @@ static void *self_handle(void) {
     return h;
 }
 
+/* Simulated dlopen failures bypass the loader's dlerror state. */
+char *__wrap_dlerror(void) {
+    return "stub loader error";
+}
+
 void *__wrap_dlopen(const char *path, int flags) {
     if (path) {
         if (strstr(path, "libcuda")) {
@@ -448,6 +453,7 @@ def _build_probe(tmpdir: Path) -> Path:
             "-Werror",
             "-rdynamic",
             "-Wl,--wrap=dlopen",
+            "-Wl,--wrap=dlerror",
             "-Wl,--wrap=dlsym",
             "-Wl,--wrap=dlclose",
             "-Wl,--wrap=malloc",
