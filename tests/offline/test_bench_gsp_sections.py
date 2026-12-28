@@ -100,6 +100,24 @@ worker.wait()
      time.sleep(0.01)
     else:
      self.fail(f'descendant {pid} survived timeout')
+ def test_interrupted_grace_preserves_timeout_and_reaps_leader(self):
+  for interruption in (KeyboardInterrupt(), SystemExit(128+signal.SIGTERM)):
+   with self.subTest(interruption=interruption):
+    timeout = subprocess.TimeoutExpired(['cargo'], 1)
+    proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
+    proc.communicate.side_effect = timeout
+    with (
+     patch.object(subprocess, 'Popen', return_value=proc),
+     patch.object(os, 'waitid', create=True),
+     patch.object(os, 'killpg') as kill,
+     patch.object(time, 'sleep', side_effect=interruption) as sleep,
+     self.assertRaises(subprocess.TimeoutExpired) as raised,
+    ):
+     mod._run_cargo_build(['cargo'], None, timeout=1)
+    self.assertIs(raised.exception, timeout)
+    sleep.assert_called_once_with(0.25)
+    self.assertEqual(kill.call_args_list,[call(1234,signal.SIGTERM),call(1234,signal.SIGKILL)])
+    proc.wait.assert_called_once_with(timeout=1)
  def test_cargo_timeout_kills_group_before_reaping_leader(self):
   cmd = ['cargo']
   timeout = subprocess.TimeoutExpired(cmd, 1)
