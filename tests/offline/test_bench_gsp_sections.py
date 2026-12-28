@@ -68,7 +68,7 @@ time.sleep(5)
   leader="""
 import subprocess, sys
 from pathlib import Path
-worker=subprocess.Popen([sys.executable,'-c','import time; time.sleep(8)'])
+worker=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])
 Path(sys.argv[1]).write_text(str(worker.pid))
 worker.wait()
 """
@@ -83,14 +83,14 @@ worker.wait()
      hook.write_text(f'#!{sys.executable}\nimport sys\nsys.argv=[__file__, {str(pid_file)!r}]\n'+leader)
      hook.chmod(0o700)
      with (
-      patch.object(mod,'ROOT',root),patch.object(mod,'GIT_TIMEOUT',1),
+      patch.object(mod,'ROOT',root),patch.object(mod,'GIT_TIMEOUT',5),
       self.assertRaisesRegex(RuntimeError,'retain for recovery') as raised,
      ):
       mod.private_worktree(stack,Path(tmp)/'checkout','HEAD')
      self.assertIsInstance(raised.exception.__cause__,subprocess.TimeoutExpired)
     else:
      with self.assertRaises(subprocess.TimeoutExpired):
-      mod._run_cargo_build(cmd,None,timeout=1)
+      mod._run_cargo_build(cmd,None,timeout=5)
     pid=pid_file.read_text()
     deadline=time.monotonic()+1
     while time.monotonic()<deadline:
