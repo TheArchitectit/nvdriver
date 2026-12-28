@@ -362,9 +362,21 @@ int main(int argc, char **argv)
                 result("mmap of a cuMemMap export", 0, msg);
                 if (m != MAP_FAILED)
                     munmap(m, vsz);
-                CK(p_cuMemUnmap(va, vsz));
-                CK(p_cuMemRelease(h));
-                CK(p_cuMemAddressFree(va, vsz));
+                {
+                    CUresult rc;
+                    if ((rc = p_cuMemUnmap(va, vsz)) != 0) {
+                        snprintf(msg, sizeof(msg), "cuMemUnmap failed: %d", rc);
+                        result("cleanup cuMemUnmap", 0, msg);
+                    }
+                    if ((rc = p_cuMemRelease(h)) != 0) {
+                        snprintf(msg, sizeof(msg), "cuMemRelease failed: %d", rc);
+                        result("cleanup cuMemRelease", 0, msg);
+                    }
+                    if ((rc = p_cuMemAddressFree(va, vsz)) != 0) {
+                        snprintf(msg, sizeof(msg), "cuMemAddressFree failed: %d", rc);
+                        result("cleanup cuMemAddressFree", 0, msg);
+                    }
+                }
             } else {
                 int before, after, untouched = 1;
 

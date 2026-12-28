@@ -59,6 +59,10 @@ typedef struct {
     size_t size;
     int refcnt;
     int is_vmm;
+    uint64_t reserved_va;
+    int vmm_handle_live;
+    int vmm_va_reserved;
+    int vmm_mapped;
 } Backing;
 
 typedef struct {
@@ -341,19 +345,32 @@ CUresult cuMemCreate(uint64_t *h, size_t size, const void *prop, unsigned long l
     g_backings[idx].size = size;
     g_backings[idx].refcnt = 1;
     g_backings[idx].is_vmm = 1;
+    g_backings[idx].reserved_va = 0;
+    g_backings[idx].vmm_handle_live = 1;
+    g_backings[idx].vmm_va_reserved = 0;
+    g_backings[idx].vmm_mapped = 0;
     g_vmm_creates++;
     *h = (uint64_t)(idx + 1);
     return 0;
 }
 CUresult cuMemAddressReserve(CUdeviceptr *va, size_t size, size_t align, CUdeviceptr addr, unsigned long long flags) {
-    (void)size; (void)align; (void)addr; (void)flags;
+    (void)align; (void)addr; (void)flags;
+    if (g_n_backings <= 0) return 1;
+    Backing *b = &g_backings[g_n_backings - 1];
+    if (!b->is_vmm || b->size != size || b->vmm_va_reserved) return 1;
+    b->reserved_va = (uint64_t)(uintptr_t)b->buf;
+    b->vmm_va_reserved = 1;
     g_vmm_reserves++;
-    /* Return backing address of the most recently created VMM handle. */
-    *va = (CUdeviceptr)(uintptr_t)g_backings[g_n_backings - 1].buf;
+    *va = (CUdeviceptr)b->reserved_va;
     return 0;
 }
 CUresult cuMemMap(CUdeviceptr va, size_t size, size_t off, uint64_t h, unsigned long long flags) {
-    (void)va; (void)size; (void)off; (void)h; (void)flags;
+    (void)off; (void)flags;
+    if (h == 0 || h > (uint64_t)g_n_backings) return 1;
+    Backing *b = &g_backings[(int)(h - 1)];
+    if (!b->is_vmm || !b->vmm_handle_live || !b->vmm_va_reserved || b->vmm_mapped) return 1;
+    if (b->reserved_va != (uint64_t)va || b->size != size) return 1;
+    b->vmm_mapped = 1;
     g_vmm_maps++;
     return 0;
 }
@@ -362,20 +379,37 @@ CUresult cuMemSetAccess(CUdeviceptr va, size_t size, const void *desc, size_t co
     return 0;
 }
 CUresult cuMemUnmap(CUdeviceptr va, size_t size) {
-    (void)va; (void)size;
-    g_vmm_unmaps++;
-    return 0;
+    for (int i = 0; i < g_n_backings; i++) {
+        Backing *b = &g_backings[i];
+        if (b->is_vmm && b->vmm_mapped && b->reserved_va == (uint64_t)va && b->size == size) {
+            b->vmm_mapped = 0;
+            g_vmm_unmaps++;
+            return 0;
+        }
+    }
+    return 1;
 }
 CUresult cuMemRelease(uint64_t h) {
+    if (h == 0 || h > (uint64_t)g_n_backings) return 1;
+    Backing *b = &g_backings[(int)(h - 1)];
+    if (!b->is_vmm || !b->vmm_handle_live) return 1;
+    b->vmm_handle_live = 0;
     g_vmm_releases++;
-    int idx = (int)h - 1;
-    if (idx >= 0 && idx < g_n_backings) backing_put(&g_backings[idx]);
+    backing_put(b);
     return 0;
 }
 CUresult cuMemAddressFree(CUdeviceptr va, size_t size) {
-    (void)va; (void)size;
-    g_vmm_frees++;
-    return 0;
+    for (int i = 0; i < g_n_backings; i++) {
+        Backing *b = &g_backings[i];
+        if (b->is_vmm && b->vmm_va_reserved && !b->vmm_mapped &&
+            b->reserved_va == (uint64_t)va && b->size == size) {
+            b->vmm_va_reserved = 0;
+            b->reserved_va = 0;
+            g_vmm_frees++;
+            return 0;
+        }
+    }
+    return 1;
 }
 
 __attribute__((destructor))
