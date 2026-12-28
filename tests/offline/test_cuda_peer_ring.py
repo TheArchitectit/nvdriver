@@ -1,61 +1,73 @@
 """Check the ring workloads against CPU implementations of their CUDA calls."""
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import subprocess
 import tempfile
-from threading import current_thread, main_thread
+import sys
 import unittest
 
 try:
+    from ._compiler import cc_cmd
     from ._process_group import run_process_group
 except ImportError:
+    from _compiler import cc_cmd
     from _process_group import run_process_group
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-@contextmanager
-def _termination_as_exit():
-    if current_thread() is not main_thread():
-        yield
-        return
-    installed = []
-    exiting = False
-
-    def _terminate(signum, _frame):
-        nonlocal exiting
-        if not exiting:
-            exiting = True
-            raise SystemExit(128 + signum)
-
-    try:
-        for signum in (signal.SIGTERM, signal.SIGHUP):
-            if signal.getsignal(signum) == signal.SIG_DFL:
-                signal.signal(signum, _terminate)
-                installed.append(signum)
-        yield
-    finally:
-        for signum in installed:
-            signal.signal(signum, signal.SIG_DFL)
 
 
 def build_probe(directory, name):
     probe = Path(directory) / name
     source = ROOT / "tools" / (name + ".c")
     stub = Path(__file__).with_name("cuda_peer_ring_stub.c")
-    cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-    with _termination_as_exit():
-        run_process_group(
-            [*cc, "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
-             "-ldl", "-o", str(probe)],
-            check=True,
-            timeout=60,
-        )
+    run_process_group(
+        [*cc_cmd(), "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
+         "-ldl", "-o", str(probe)],
+        check=True,
+        timeout=60,
+        forward_termination=True,
+    )
     return probe
+
+
+class CompilerTests(unittest.TestCase):
+    def test_sigterm_during_build_stops_unittest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compiler = Path(directory) / "fake compiler"
+            compiler.write_text(
+                "#!/bin/sh\n"
+                "trap 'touch received; exit 0' TERM\n"
+                "kill -TERM \"$PPID\"\n"
+                "sleep 3\n",
+                encoding="utf-8",
+            )
+            compiler.chmod(0o700)
+            script = """
+import unittest
+from pathlib import Path
+from test_cuda_peer_ring import build_probe
+
+class Build(unittest.TestCase):
+    def test_build(self):
+        build_probe(".", "probe")
+
+    def test_later(self):
+        Path("continued").touch()
+
+unittest.main()
+"""
+            result = run_process_group(
+                [sys.executable, "-c", script],
+                cwd=directory,
+                env=dict(os.environ, CC=str(compiler), PYTHONPATH=str(Path(__file__).resolve().parent)),
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+            self.assertTrue((Path(directory) / "received").exists())
+            self.assertFalse((Path(directory) / "continued").exists())
 
 
 class PeerRingTests(unittest.TestCase):

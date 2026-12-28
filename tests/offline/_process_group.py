@@ -1,9 +1,11 @@
 """Bounded subprocess runs for offline tests that may start descendants."""
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import os
 import signal
 import subprocess
+from threading import current_thread, main_thread
+import time
 
 
 def _owns_group(proc, error):
@@ -38,7 +40,52 @@ def _communicate(proc, input, timeout):
         del proc._wait
 
 
-def run_process_group(argv, *, timeout, check=False, capture_output=False, input=None, **kwargs):
+class _Termination(BaseException):
+    pass
+
+
+@contextmanager
+def _termination(enabled):
+    installed = []
+    pending = None
+    ready = False
+
+    def terminate(signum, _frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum
+            if ready:
+                raise _Termination(signum)
+
+    def arm():
+        nonlocal ready
+        ready = True
+        if pending is not None:
+            raise _Termination(pending)
+
+    def disarm():
+        nonlocal ready
+        ready = False
+        return pending
+
+    try:
+        if enabled and current_thread() is main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(signum) == signal.SIG_DFL:
+                    signal.signal(signum, terminate)
+                    installed.append(signum)
+        yield arm, disarm
+    finally:
+        ready = False
+        for signum in installed:
+            signal.signal(signum, signal.SIG_DFL)
+        if pending is not None:
+            # unittest catches SystemExit. Restore the original signal exit.
+            os.kill(os.getpid(), pending)
+
+
+def run_process_group(argv, *, timeout, check=False, capture_output=False, input=None,
+                      forward_termination=False, **kwargs):
     """Run in a private session and clean up its owned group on failure.
 
     The calling test must keep the default SIGCHLD disposition and must not
@@ -55,26 +102,35 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
             raise ValueError("stdout and stderr cannot be passed with capture_output")
         kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
-    try:
-        stdout, stderr = _communicate(proc, input, timeout)
-    except BaseException as error:
-        # An unreaped leader pins the PGID, even if a descendant alone holds a pipe open.
-        # Cleanup errors must not replace the communication failure.
-        with suppress(OSError):
-            if _owns_group(proc, error):
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=1)
-        raise
-    finally:
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                # communicate already closed its pipes on success. A failed
-                # flush during cleanup must not mask a communication error.
-                with suppress(OSError):
-                    stream.close()
+    with _termination(forward_termination) as (arm, disarm):
+        proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+        try:
+            arm()
+            stdout, stderr = _communicate(proc, input, timeout)
+        except BaseException as error:
+            signum = disarm()
+            # An unreaped leader pins the PGID, even if a descendant alone holds a pipe open.
+            # Cleanup errors must not replace the communication failure.
+            with suppress(OSError):
+                if _owns_group(proc, error):
+                    if signum is not None:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signum)
+                            # Keep the leader unreaped throughout the grace period.
+                            time.sleep(0.25)
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
+            raise
+        finally:
+            disarm()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    # communicate already closed its pipes on success. A failed
+                    # flush during cleanup must not mask a communication error.
+                    with suppress(OSError):
+                        stream.close()
 
     result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     if check:
