@@ -102,6 +102,8 @@ def _collect_unreaped(proc: subprocess.Popen[bytes], timeout: float) -> tuple[st
 def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
     cancelled = False
     collecting = False
+    proc: subprocess.Popen[bytes] | None = None
+    stopped = False
 
     def terminate(signum, frame):
         nonlocal cancelled
@@ -125,10 +127,10 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
             collecting = False
             if cancelled:
                 raise SystemExit(128 + signal.SIGTERM)
-            return subprocess.CompletedProcess(cmd, proc.wait(), stdout, stderr)
         except BaseException:
             collecting = False
             _stop_group(proc)
+            stopped = True
             raise
         finally:
             for stream in (proc.stdout, proc.stderr):
@@ -137,7 +139,10 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
     finally:
         signal.signal(signal.SIGTERM, previous)
         if cancelled:
+            if proc is not None and not stopped:
+                _stop_group(proc)
             raise SystemExit(128 + signal.SIGTERM)
+    return subprocess.CompletedProcess(cmd, proc.wait(), stdout, stderr)
 
 
 def _load_module():
