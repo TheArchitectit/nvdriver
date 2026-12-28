@@ -2330,7 +2330,10 @@ fn resolve_fault_gpu<'a>(
         return resolve_fault_bdf(gpus, bdf);
     }
     if let Some(gid) = event.gpu_id {
-        return unique_gpu(gpus.iter().filter(|g| pci_gpu_id_of_bdf(&g.bdf) == Some(gid)));
+        return unique_gpu(
+            gpus.iter()
+                .filter(|g| pci_gpu_id_of_bdf(&g.bdf) == Some(gid)),
+        );
     }
     match event.kind {
         FaultKind::HbmAdaptiveBackoff { .. } | FaultKind::HbmLockFailed { .. } => {
