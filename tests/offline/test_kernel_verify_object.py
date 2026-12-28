@@ -122,6 +122,9 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
             if cancelled:
                 raise SystemExit(128 + signal.SIGTERM)
             stdout, stderr = _collect_unreaped(proc, timeout)
+            collecting = False
+            if cancelled:
+                raise SystemExit(128 + signal.SIGTERM)
             return subprocess.CompletedProcess(cmd, proc.wait(), stdout, stderr)
         except BaseException:
             collecting = False
