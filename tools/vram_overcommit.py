@@ -90,9 +90,6 @@ class Program:
         checked = self.line()
         count = checked.get("bad_chunks") if isinstance(checked, dict) else None
         if type(count) is not int or count < 0 or checked.get("event") != "checked":
-            status = self.process.poll()
-            if status is not None:
-                self.result["exit"] = status
             raise RuntimeError("helper did not report a valid data check")
         self.result |= checked
         del self.result["event"]
@@ -132,8 +129,11 @@ def together(binary, apis, limit=None, beside=None, *, gpu):
         return {**result, "error": str(e), "programs": [p.result for p in programs]}
     finally:
         for p in programs:
-            if p.process.poll() is None:
+            status = p.process.poll()
+            if status is None:
                 p.stop()
+            else:
+                p.result.setdefault("exit", status)
 
 
 def main():

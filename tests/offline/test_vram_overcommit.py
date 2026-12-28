@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import vram_overcommit as runner  # noqa: E402
@@ -54,22 +54,25 @@ class VramOvercommit(unittest.TestCase):
             for call in smi.call_args_list[1:]:
                 self.assertEqual(call.args[1:3], ("-i", self.gpu))
 
-    def test_invalid_check_preserves_already_known_helper_exit(self):
-        for status in (7, None):
+    def test_invalid_check_preserves_all_known_helper_exits(self):
+        for invalid, statuses in ((0, (0, 7)), (1, (7, 0)), (1, (None, 7))):
+            codes = dict(zip(("cuda", "vk"), statuses))
+            filled = [{"event": "filled", "api": api, "held_mib": 64} for api in codes]
+            checks = [{"event": "checked", "bad_chunks": 0} for _ in range(invalid)]
+            helpers = [Mock() for _ in codes]
+            for helper, status in zip(helpers, statuses):
+                helper.poll.return_value = status
             with (
-                self.subTest(status=status),
-                patch.object(subprocess, "Popen") as start,
-                patch.object(runner.Program, "line", side_effect=[
-                    {"event": "filled", "held_mib": 64}, {"event": "checked"},
-                ]),
+                self.subTest(invalid=invalid, statuses=statuses),
+                patch.object(subprocess, "Popen", side_effect=helpers),
+                patch.object(runner.Program, "line", side_effect=[*filled, *checks, {"event": "checked"}]),
             ):
-                start.return_value.poll.return_value = status
-                result = runner.together("helper", ["cuda"], gpu=self.gpu)
+                result = runner.together("helper", list(codes), gpu=self.gpu)
                 self.assertEqual(result["error"], "helper did not report a valid data check")
-                expected = {"event": "filled", "held_mib": 64}
-                if status is not None:
-                    expected["exit"] = status
-                self.assertEqual(result["programs"], [expected])
+                self.assertEqual(
+                    [(p["api"], p.get("exit")) for p in result["programs"]],
+                    list(codes.items()),
+                )
 
     def test_helpers_get_the_same_uuid(self):
         with patch.object(subprocess, "Popen") as start, patch.object(runner.Program, "line", return_value={}):
