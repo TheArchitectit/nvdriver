@@ -791,12 +791,23 @@ mod multistate_oracle_bridge {
     #[test]
     fn ctrl_ext10_dispatch_covers_static_status_groups_and_unknown() {
         assert_eq!(dispatch(CMD_CLS_0100_0102, &mut []), Some(NvStatus(0x2f)));
-        assert_eq!(dispatch(CMD_CLS_0004_0110, &mut []), Some(status::INVALID_ARGUMENT));
-        assert_eq!(dispatch(CMD_CLS_0002_0101, &mut []), Some(status::INVALID_OBJECT));
-        assert_eq!(dispatch(CMD_CLS_00FE_0101, &mut []), Some(status::INVALID_STATE));
-        assert_eq!(dispatch(CMD_CLS_0002_0102, &mut []), Some(status::NOT_SUPPORTED));
+        assert_eq!(
+            dispatch(CMD_CLS_0004_0110, &mut []),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            dispatch(CMD_CLS_0002_0101, &mut []),
+            Some(status::INVALID_OBJECT)
+        );
+        assert_eq!(
+            dispatch(CMD_CLS_00FE_0101, &mut []),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(
+            dispatch(CMD_CLS_0002_0102, &mut []),
+            Some(status::NOT_SUPPORTED)
+        );
         assert_eq!(dispatch(CMD_CLS_000F_0101, &mut []), Some(status::OK));
         assert_eq!(dispatch(0xdead_beef, &mut []), None);
     }
 }
-
