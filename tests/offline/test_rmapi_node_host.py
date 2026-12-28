@@ -336,6 +336,9 @@ MOCK_HEADERS: dict[str, str] = {
         #define pr_info_once(fmt, ...)        do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
         #define pr_warn_once(fmt, ...)        do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
         #define pr_err_once(fmt, ...)         do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+        struct ratelimit_state { int interval; int burst; };
+        #define DEFINE_RATELIMIT_STATE(name, iv, br) struct ratelimit_state name = { (iv), (br) }
+        static inline int __ratelimit(struct ratelimit_state *rs) { (void)rs; return 1; }
         #define dev_warn(dev, fmt, ...)       do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
         #define WARN_ON(cond) ({ int __c = !!(cond); __c; })
         #define WARN_ON_ONCE(cond) WARN_ON(cond)
@@ -1139,6 +1142,7 @@ MOCK_HEADERS: dict[str, str] = {
 
         static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
         static inline bool time_after(unsigned long a, unsigned long b) { return (long)(b - a) < 0; }
+        static inline bool time_before(unsigned long a, unsigned long b) { return time_after(b, a); }
         static inline bool time_after_eq(unsigned long a, unsigned long b) { return (long)(a - b) >= 0; }
         static inline void msleep(unsigned int ms) { M.jiffies_val += ms; }
         static inline void udelay(unsigned long us) { (void)us; }
@@ -1413,6 +1417,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/poll.h": '#include "mock_rmapi_state.h"\n',
     "linux/printk.h": '#include "mock_rmapi_state.h"\n',
     "linux/proc_fs.h": '#include "mock_rmapi_state.h"\n',
+    "linux/ratelimit.h": '#include "mock_rmapi_state.h"\n',
     "linux/rcupdate.h": '#include "mock_rmapi_state.h"\n',
     "linux/scatterlist.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched.h": '#include "mock_rmapi_state.h"\n',
@@ -3071,7 +3076,7 @@ TEST_HARNESS_C = textwrap.dedent(
         /* 1. Reserve slot & schedule PGRAPH RC fault inline -> recovers cleanly */
         u64 epoch = nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
         assert(epoch != 0);
-        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x100000ULL, 13u, 0x1u, 0x2u, 0x3u, epoch);
+        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x100000ULL, 13u, 0x1u, 0x2u, 0x3u, 0ULL, epoch);
         assert(M.rc_recover_pgraph_calls == 1);
         assert(M.rc_recover_pgraph_inst_ptrs[0] == 0x100000ULL);
         assert(mock_pending_work_count() == 0);
@@ -3081,8 +3086,8 @@ TEST_HARNESS_C = textwrap.dedent(
         u64 e1 = nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
         u64 e2 = nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
         assert(e1 != 0 && e2 != 0);
-        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x200000ULL, 13u, 0x1u, 0x2u, 0x3u, e1);
-        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x300000ULL, 31u, 0x1u, 0x2u, 0x3u, e2);
+        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x200000ULL, 13u, 0x1u, 0x2u, 0x3u, 0ULL, e1);
+        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x300000ULL, 31u, 0x1u, 0x2u, 0x3u, 0ULL, e2);
         assert(mock_pending_work_count() == 1);
         nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id, 0x200000ULL);
         mock_flush_pending_works();
@@ -3093,7 +3098,7 @@ TEST_HARNESS_C = textwrap.dedent(
         /* 3. Purge clears queued fault without recovering */
         u64 e3 = nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
         assert(e3 != 0);
-        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x380000ULL, 31u, 0x1u, 0x2u, 0x3u, e3);
+        nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1ULL, 0x380000ULL, 31u, 0x1u, 0x2u, 0x3u, 0ULL, e3);
         assert(mock_pending_work_count() == 1);
         nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id);
         mock_flush_pending_works();
