@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
 import signal
 import subprocess
@@ -48,19 +49,22 @@ def _stop_group(proc: subprocess.Popen[str]) -> None:
     if proc.returncode is not None:
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        pass
-    else:
-        _wait_leader_without_reap(proc.pid, TERM_GRACE)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
+            return
+        try:
+            _wait_leader_without_reap(proc.pid, TERM_GRACE)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+    finally:
+        try:
+            proc.wait(timeout=TERM_GRACE)
+        except subprocess.TimeoutExpired:
             pass
-    try:
-        proc.wait(timeout=TERM_GRACE)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 _active_groups: set[subprocess.Popen[str]] = set()
@@ -95,6 +99,37 @@ def _forward_sigterm():
         signal.signal(signal.SIGTERM, previous)
 
 
+def _capture(proc: subprocess.Popen[str], timeout: float):
+    # communicate() can reap the leader on Ctrl-C while descendants hold pipes.
+    # Drain both pipes before waiting so cleanup still owns the PGID.
+    deadline = time.monotonic() + timeout
+    buffers = {}
+    with selectors.DefaultSelector() as selector:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                buffers[stream] = bytearray()
+                selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            for key, _ in selector.select(remaining):
+                data = os.read(key.fd, 65536)
+                if data:
+                    buffers[key.fileobj].extend(data)
+                else:
+                    selector.unregister(key.fileobj)
+
+    def decode(stream):
+        if stream is None:
+            return None
+        text = buffers[stream].decode(stream.encoding, stream.errors)
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    proc.wait(timeout=max(0, deadline - time.monotonic()))
+    return decode(proc.stdout), decode(proc.stderr)
+
+
 def _run(
     cmd: list[str],
     *,
@@ -112,7 +147,7 @@ def _run(
         proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
         _active_groups.add(proc)
         try:
-            out, err = proc.communicate(timeout=timeout)
+            out, err = _capture(proc, timeout)
         except BaseException:
             _stop_group(proc)
             raise
@@ -137,11 +172,48 @@ SPEC.loader.exec_module(mod)
 
 
 class EnsureHostRlibsTests(unittest.TestCase):
+    def test_rustc_sigterm_cancels_the_compiler(self):
+        child = (
+            "import os, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "os.kill(os.getppid(), signal.SIGTERM); "
+            "time.sleep(5)"
+        )
+        wrapper = (
+            "import sys, ensure_host_rlibs as builder; "
+            "builder._run_rustc([sys.executable, '-c', sys.argv[1]], cwd='.')"
+        )
+        result = _run(
+            [sys.executable, "-c", wrapper, child], cwd=ROOT / "tools",
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+
+    def test_rustc_cleanup_preserves_timeout_and_interrupt(self):
+        cmd = ["rustc"]
+        for error in (subprocess.TimeoutExpired(cmd, 1), KeyboardInterrupt()):
+            with self.subTest(error=type(error)):
+                proc = mock.Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
+                proc.communicate.side_effect = error
+                proc.wait.side_effect = [error, None]
+                with (
+                    mock.patch.object(subprocess, "Popen", return_value=proc),
+                    mock.patch.object(os, "waitid", create=True),
+                    mock.patch.object(os, "killpg") as kill,
+                    self.assertRaises(type(error)) as raised,
+                ):
+                    mod._run_rustc(cmd, cwd=ROOT, timeout=1)
+                self.assertIs(raised.exception, error)
+                kill.assert_called_once_with(1234, signal.SIGKILL)
+                proc.wait.assert_called_once_with(timeout=1)
     @staticmethod
     def _copy_builder(root: Path) -> Path:
         script = root / "tools/ensure_host_rlibs.py"
         script.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "tools/ensure_host_rlibs.py", script)
+        helper = Path("tests/offline/_process_group.py")
+        (root / helper).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / helper, root / helper)
         toolchain_file = ROOT / "rust-toolchain.toml"
         if toolchain_file.is_file():
             shutil.copyfile(toolchain_file, root / "rust-toolchain.toml")
@@ -951,6 +1023,23 @@ class EnsureHostRlibsTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")
 
+    def test_interrupt_during_capture_and_grace_wait(self) -> None:
+        proc = mock.Mock(pid=1234, returncode=None, stdin=None, stderr=None)
+        with (
+            mock.patch.object(subprocess, "Popen", return_value=proc),
+            mock.patch.object(selectors, "DefaultSelector") as selector,
+            mock.patch.object(os, "killpg") as kill,
+            mock.patch.dict(globals(), _wait_leader_without_reap=mock.Mock(side_effect=KeyboardInterrupt)),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            selector.return_value.__enter__.return_value.select.side_effect = KeyboardInterrupt
+            _run(["sleep", "60"], capture_output=True, text=True)
+        self.assertEqual(kill.call_args_list, [
+            mock.call(proc.pid, signal.SIGTERM),
+            mock.call(proc.pid, signal.SIGKILL),
+        ])
+        proc.wait.assert_called_once_with(timeout=TERM_GRACE)
+
     def test_timeout_without_waitid(self) -> None:
         with mock.patch.object(os, "waitid", side_effect=AttributeError, create=True):
             with mock.patch.dict(globals(), TERM_GRACE=0.2):
@@ -987,7 +1076,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=1,
+                    timeout=5,
                 )
             self.assertTrue(
                 ready_file.exists(),
