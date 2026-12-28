@@ -252,13 +252,17 @@ ex = m.Executor(plan)
 ex.in_private_namespace = True
 ex.run()
 
-assert not os.path.exists(workdir), f"workdir leaked: {workdir}"
-assert os.listdir(tmp_root) == [], f"TMPDIR not empty: {os.listdir(tmp_root)}"
-assert (dest_dev / "sentinel").read_text() == "ok\n"
-assert (dest_cover / "nvidia" / "initstate").read_text() == "live\n"
-assert (dest_cover / "existing_mod" / "initstate").read_text() == "live\n"
-assert dest_mask.read_text() == ""
-assert (dest_mask.stat().st_mode & 0o111) == 0
+def require(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+require(not os.path.exists(workdir), f"workdir leaked: {workdir}")
+require(os.listdir(tmp_root) == [], f"TMPDIR not empty: {os.listdir(tmp_root)}")
+require((dest_dev / "sentinel").read_text() == "ok\n", "dev sentinel mismatch")
+require((dest_cover / "nvidia" / "initstate").read_text() == "live\n", "staged nvidia initstate mismatch")
+require((dest_cover / "existing_mod" / "initstate").read_text() == "live\n", "host existing_mod initstate mismatch")
+require(dest_mask.read_text() == "", "modprobe mask content mismatch")
+require((dest_mask.stat().st_mode & 0o111) == 0, "modprobe mask remained executable")
 
 # 2. Failure path: abort after mounting tmpfs + nested mount under workdir -> cleanup removes all.
 workdir2 = os.path.realpath(tempfile.mkdtemp(prefix="rmapi-ns-", dir=str(tmp_root)))
@@ -277,8 +281,8 @@ ex2 = m.Executor(plan2)
 ex2.in_private_namespace = True
 ex2.run()
 m._cleanup_auto_workdir(workdir2, ex2)
-assert not os.path.exists(workdir2), f"workdir2 leaked: {workdir2}"
-assert os.listdir(tmp_root) == [], f"TMPDIR not empty after error cleanup: {os.listdir(tmp_root)}"
+require(not os.path.exists(workdir2), f"workdir2 leaked: {workdir2}")
+require(os.listdir(tmp_root) == [], f"TMPDIR not empty after error cleanup: {os.listdir(tmp_root)}")
 print("LIVE_NS_OK")
 """
         with tempfile.TemporaryDirectory() as tmp_root, tempfile.TemporaryDirectory() as target_root:
