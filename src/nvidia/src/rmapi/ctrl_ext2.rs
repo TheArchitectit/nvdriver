@@ -518,7 +518,13 @@ mod tests {
         );
         for slot in [0, 64, 128, 192] {
             assert_eq!(buf[slot], 0, "slot {slot} must be null-terminated");
-            assert_eq!(buf[slot + 1], 0xaa, "non-leading byte should stay intact");
+            for offset in 1..64 {
+                assert_eq!(
+                    buf[slot + offset],
+                    0xaa,
+                    "non-leading byte {offset} of slot {slot} should stay intact"
+                );
+            }
         }
     }
 
@@ -551,10 +557,7 @@ mod tests {
         );
         for cmd in [CMD_PERF_A00D, CMD_PERF_A066] {
             let mut buf = [0u8; 20];
-            assert_eq!(
-                dispatch(cmd, &mut buf),
-                Some(status::INVALID_PARAM_STRUCT)
-            );
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::INVALID_PARAM_STRUCT));
             put_u32(&mut buf, 16, 1);
             assert_eq!(dispatch(cmd, &mut buf), Some(status::NOT_SUPPORTED));
         }
@@ -604,29 +607,58 @@ mod tests {
             assert_eq!(get_u32(&ok, 12 + i * 32 + 8), want_freq);
         }
 
-        // Exact-size buffer with max clk_count=32 breaks cleanly before overflowing 0x410
-        let mut max_cnt = vec![0u8; 0x410];
+        // Exact-size buffer with max clk_count=32 processes all 32 entries without overflowing 0x410
+        let mut max_cnt = vec![0x55u8; 0x410];
+        put_u32(&mut max_cnt, 4, 0);
         put_u32(&mut max_cnt, 8, 32);
+        put_u32(&mut max_cnt, 0x40c, 32);
+        for i in 0..32usize {
+            let base = 12 + i * 32;
+            let dom = match i % 4 {
+                0 => 0x0010_0000,
+                1 => 0x0000_0001,
+                2 => 0x0000_0010,
+                _ => 0x0000_0040,
+            };
+            put_u32(&mut max_cnt, base, dom);
+            put_u32(&mut max_cnt, base + 8, 0);
+        }
         assert_eq!(dispatch(CMD_PERF_A028, &mut max_cnt), Some(status::OK));
         assert_eq!(get_u32(&max_cnt, 4), 4);
+        assert_eq!(get_u32(&max_cnt, 0x40c), 32);
+        for i in 0..32usize {
+            let want_freq = match i % 4 {
+                0 => 0x0008_77f8,
+                1 => 0x0013_af10,
+                2 => 0x000d_63bc,
+                _ => 0x0012_4f80,
+            };
+            assert_eq!(get_u32(&max_cnt, 12 + i * 32 + 8), want_freq);
+        }
     }
 
     #[test]
     fn perf_check_counts_a09f_lpwr_a708_and_perf_e02c() {
         let short = vec![0u8; 0x20f];
-        assert_eq!(
-            perf_check_counts_a09f(&short),
-            status::INVALID_PARAM_STRUCT
-        );
+        assert_eq!(perf_check_counts_a09f(&short), status::INVALID_PARAM_STRUCT);
         let mut a09f = vec![0u8; 0x210];
         put_u32(&mut a09f, 8, 32);
         put_u32(&mut a09f, 0x20c, 32);
-        assert_eq!(dispatch(CMD_PERF_A09F, &mut a09f), Some(status::NOT_SUPPORTED));
+        assert_eq!(
+            dispatch(CMD_PERF_A09F, &mut a09f),
+            Some(status::NOT_SUPPORTED)
+        );
         put_u32(&mut a09f, 8, 33);
-        assert_eq!(dispatch(CMD_PERF_A09F, &mut a09f), Some(status::INVALID_ARGUMENT));
+        assert_eq!(
+            dispatch(CMD_PERF_A09F, &mut a09f),
+            Some(status::INVALID_ARGUMENT)
+        );
         put_u32(&mut a09f, 8, 0);
         put_u32(&mut a09f, 0x20c, 33);
-        assert_eq!(dispatch(CMD_PERF_A09F, &mut a09f), Some(status::INVALID_ARGUMENT));
+        assert_eq!(
+            dispatch(CMD_PERF_A09F, &mut a09f),
+            Some(status::INVALID_ARGUMENT)
+        );
 
         assert_eq!(lpwr_get_status_a708(&mut []), status::INVALID_PARAM_STRUCT);
         let mut a708 = [0u8; 1];
@@ -643,14 +675,32 @@ mod tests {
 
     #[test]
     fn dispatch_covers_static_status_groups_zero_helpers_and_unknown() {
-        assert_eq!(dispatch(CMD_CE_2A11, &mut []), Some(status::INSUFFICIENT_RESOURCES));
-        assert_eq!(dispatch(CMD_INTERNAL_0ABD, &mut []), Some(status::INVALID_OBJECT));
-        assert_eq!(dispatch(CMD_INTERNAL_0AB4, &mut []), Some(status::INVALID_PARAMETER));
-        assert_eq!(dispatch(CMD_INTERNAL_0AD4, &mut []), Some(status::INVALID_POINTER));
-        assert_eq!(dispatch(CMD_LPWR_2802, &mut []), Some(status::INVALID_REQUEST));
+        assert_eq!(
+            dispatch(CMD_CE_2A11, &mut []),
+            Some(status::INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(
+            dispatch(CMD_INTERNAL_0ABD, &mut []),
+            Some(status::INVALID_OBJECT)
+        );
+        assert_eq!(
+            dispatch(CMD_INTERNAL_0AB4, &mut []),
+            Some(status::INVALID_PARAMETER)
+        );
+        assert_eq!(
+            dispatch(CMD_INTERNAL_0AD4, &mut []),
+            Some(status::INVALID_POINTER)
+        );
+        assert_eq!(
+            dispatch(CMD_LPWR_2802, &mut []),
+            Some(status::INVALID_REQUEST)
+        );
         assert_eq!(dispatch(CMD_CLK_901B, &mut []), Some(status::INVALID_STATE));
         assert_eq!(dispatch(CMD_BIOS_080B, &mut []), Some(status::NOT_READY));
-        assert_eq!(dispatch(CMD_DEV_CIPHER_1207, &mut []), Some(status::NOT_SUPPORTED));
+        assert_eq!(
+            dispatch(CMD_DEV_CIPHER_1207, &mut []),
+            Some(status::NOT_SUPPORTED)
+        );
         assert_eq!(dispatch(CMD_GPU_0165, &mut []), Some(status::OK));
 
         // zero_and_return short-buffer rejection + full-buffer zeroing
@@ -673,4 +723,3 @@ mod tests {
         assert_eq!(dispatch(0xdead_beef, &mut []), None);
     }
 }
-
