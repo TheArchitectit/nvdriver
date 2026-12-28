@@ -456,8 +456,10 @@ the driver proved the head was handed off.
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001` is the legacy HAL index; `4c470002` is the stage (`3` means legacy runtime active).
   `4c470003` is the ACR Falcon base, `4c470005` the firmware record count, and `4c470006` the ACR mailbox 0 value.
-- `4c470004`: Legacy FECS context size in bytes. If FECS returns no plausible size, the driver logs the
-  fallback `00180000` under the same code. Neither this note nor stage `3` proves CUDA context creation:
+- `4c470004`: Legacy FECS context size in bytes. The driver logs the fallback `00180000` only if
+  legacy FECS size discovery reads back an implausible size. If GM107's netlist size query returns
+  an invalid size and cleanup fails, the driver logs `4c47000b` and returns before legacy discovery
+  or any `4c470004` note. Neither this note nor stage `3` proves CUDA context creation:
   the [GTX 980 Ti retest (#657)](https://github.com/nvdriver/nvdriver/issues/657#issuecomment-7532977986)
   reached stage `3` with that fallback, but `cuCtxCreate_v2` returned `999`.
 - `4c47000b`: GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed activation, the unload failed (value: its errno), or was skipped because the engines are not known to have stopped (`fffffff0`, `-EBUSY`).
