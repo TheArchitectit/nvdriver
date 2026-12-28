@@ -106,6 +106,7 @@ worker.wait()
     timeout = subprocess.TimeoutExpired(['cargo'], 1)
     proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
     proc.communicate.side_effect = timeout
+    parent = Mock()
     with (
      patch.object(subprocess, 'Popen', return_value=proc),
      patch.object(os, 'waitid', create=True),
@@ -113,28 +114,46 @@ worker.wait()
      patch.object(time, 'sleep', side_effect=interruption) as sleep,
      self.assertRaises(subprocess.TimeoutExpired) as raised,
     ):
+     parent.attach_mock(kill, 'killpg')
+     parent.attach_mock(sleep, 'sleep')
+     parent.attach_mock(proc.wait, 'wait')
      mod._run_cargo_build(['cargo'], None, timeout=1)
     self.assertIs(raised.exception, timeout)
-    sleep.assert_called_once_with(0.25)
-    self.assertEqual(kill.call_args_list,[call(1234,signal.SIGTERM),call(1234,signal.SIGKILL)])
-    proc.wait.assert_called_once_with(timeout=1)
+    self.assertEqual(
+     parent.mock_calls,
+     [
+      call.killpg(1234, signal.SIGTERM),
+      call.sleep(0.25),
+      call.killpg(1234, signal.SIGKILL),
+      call.wait(timeout=1),
+     ],
+    )
  def test_cargo_timeout_kills_group_before_reaping_leader(self):
   cmd = ['cargo']
   timeout = subprocess.TimeoutExpired(cmd, 1)
   proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
   proc.communicate.side_effect = [timeout, ('', '')]
   proc.wait.side_effect = [timeout, 0]
+  parent = Mock()
   with (
    patch.object(subprocess, 'Popen', return_value=proc),
    patch.object(os, 'waitid', create=True),
    patch.object(os, 'killpg') as kill,
    self.assertRaises(subprocess.TimeoutExpired) as raised,
   ):
+   parent.attach_mock(kill, 'killpg')
+   parent.attach_mock(proc.wait, 'wait')
    mod._run_cargo_build(cmd, None, timeout=1)
   self.assertIs(raised.exception, timeout)
-  self.assertEqual(kill.call_args_list,[call(1234,signal.SIGTERM),call(1234,signal.SIGKILL)])
   proc.communicate.assert_called_once()
-  proc.wait.assert_called_once_with(timeout=1)
+  self.assertEqual(
+   parent.mock_calls,
+   [
+    call.killpg(1234, signal.SIGTERM),
+    call.killpg(1234, signal.SIGKILL),
+    call.wait(timeout=1),
+   ],
+  )
  def test_checkout_timeout_uses_bounded_process_group(self):
   timeout = subprocess.TimeoutExpired(['git'], 1)
   proc = MagicMock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
