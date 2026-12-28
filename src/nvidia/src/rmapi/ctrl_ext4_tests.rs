@@ -105,14 +105,17 @@ fn therm_and_clk_handlers() {
         dispatch(CMD_THERM_8545, &mut [0u8; 11]),
         Some(status::INVALID_PARAM_STRUCT)
     );
-    let mut b12 = [0u8; 12];
+    let mut b12 = [0xaa; 12];
+    put_u32(&mut b12, 0, 0);
     assert_eq!(dispatch(CMD_THERM_8545, &mut b12), Some(status::OK));
     assert_eq!(get_u32(&b12, 4), 0x100);
     assert_eq!(get_u32(&b12, 8), 0x100);
+    let mut b12 = [0xaa; 12];
     put_u32(&mut b12, 0, 1);
     assert_eq!(dispatch(CMD_THERM_8545, &mut b12), Some(status::OK));
     assert_eq!(get_u32(&b12, 4), 0x100);
     assert_eq!(get_u32(&b12, 8), 0x100);
+    let mut b12 = [0xaa; 12];
     put_u32(&mut b12, 0, u32::MAX);
     assert_eq!(dispatch(CMD_THERM_8545, &mut b12), Some(status::OK));
     assert_eq!(get_u32(&b12, 4), 1);
