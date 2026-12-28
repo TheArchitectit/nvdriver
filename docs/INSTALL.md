@@ -520,6 +520,23 @@ stock `240:0` node left from a previous stock module load makes `cuInit` fail wi
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
 
+### `nvidia-smi` works but `cuInit(0)` returns 3 (CUDA_ERROR_NOT_INITIALIZED)
+
+Working NVML telemetry does not establish that CUDA initialization or UVM works.
+On current `master`, reproduce with the same `libcuda.so` and, for standalone
+`nvidia_rs`, confirm that `/dev/nvidia-uvm` reaches the built-in UVM device as
+described above. Record whether stock `nvidia_uvm` and the UVM bridge were loaded.
+
+If the failure persists, capture `strace -f -e trace=openat,ioctl` around the CUDA
+probe and the kernel log from the same attempt. Include the loaded `libcuda.so`
+path and version, the firmware version from the boot log, the commit, and the
+last failing RM or UVM operation. The return code alone cannot distinguish a
+device-open failure from an RM or UVM initialization failure. In [#2447], the
+`0xc639` allocation failure appeared in only one of three runs that returned 3,
+and the tested revision predates the class support added in #1213.
+
+[#2447]: https://github.com/nvdriver/nvdriver/issues/2447
+
 ### The UVM node's device number and mode
 
 When `nvidia_rs` stands in for `nvidia_uvm` (the case above), `/dev/nvidia-rs-uvm` has stock's kind of number: minor 0
