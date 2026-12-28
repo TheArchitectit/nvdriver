@@ -17,6 +17,7 @@ _Static_assert(sizeof(NV_ENC_CREATE_BITSTREAM_BUFFER_L) == 776, "bitstream buffe
 
 static int opened, live, buffers_live, passed[4], tokens[MAX_SESSIONS];
 static unsigned long long allocated;
+static int failed;
 
 static int is(const char *key, const char *value) {
     const char *v = getenv(key);
@@ -25,7 +26,10 @@ static int is(const char *key, const char *value) {
 
 static NVENCSTATUS gate(int index, const char *name) {
     const char *at = getenv("LIMIT_AT");
-    if (is("LIMIT_STEP", name) && at && passed[index] == atoi(at)) return 10;
+    if (is("LIMIT_STEP", name) && at && passed[index] == atoi(at)) {
+        failed = 1;
+        return 10;
+    }
     passed[index]++;
     return 0;
 }
@@ -43,6 +47,7 @@ static CUresult ctx_new(CUcontext *ctx, unsigned int flags, CUdevice dev) {
 /* A context destroyed with something still in it fails the run. */
 static CUresult ctx_free(CUcontext ctx) { return ctx != &tokens || live || buffers_live || allocated; }
 static CUresult mem_new(CUdeviceptr *p, size_t bytes) {
+    if (failed && bytes != (16u << 20)) return 1;
     if (is("STUB", "vram-full")) return 2;
     allocated += bytes;
     *p = bytes;
@@ -54,6 +59,7 @@ static NVENCSTATUS enc_open(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_L *p, void **en
     if (p->device != &tokens || p->version != 0x7101000bu) return 15;
     NVENCSTATUS st = gate(0, "open");
     if (st) return st;
+    tokens[opened] = 1;
     *enc = &tokens[opened++];
     live++;
     return 0;
@@ -79,8 +85,17 @@ static NVENCSTATUS out_new(void *enc, NV_ENC_CREATE_BITSTREAM_BUFFER_L *p) {
     if (!st) { p->bitstreamBuffer = enc; buffers_live++; }
     return st;
 }
-static NVENCSTATUS buffer_del(void *enc, void *buffer) { buffers_live--; return enc != buffer; }
-static NVENCSTATUS enc_del(void *enc) { live--; return !enc; }
+static NVENCSTATUS buffer_del(void *enc, void *buffer) {
+    if (enc != buffer || !*(int *)enc) return 15;
+    buffers_live--;
+    return 0;
+}
+static NVENCSTATUS enc_del(void *enc) {
+    if (!enc) return 15;
+    *(int *)enc = 0;
+    live--;
+    return 0;
+}
 static const char *last_error(void *enc) { return enc ? "no \"memory\"\n" : NULL; }
 
 static NVENCSTATUS instance(NV_ENCODE_API_FUNCTION_LIST_L *fl) {

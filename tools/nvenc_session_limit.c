@@ -16,11 +16,13 @@
  *   - "samples" are [encoders, video memory used, BAR1 used] in bytes, from NVML, starting before the first encoder.
  *   - "alloc_after_rc" is a 16 MiB cuMemAlloc right after the failure. 0 means that this much was still free; compare
  *     "fb_used" with "fb_total" to see whether the card was nearly full.
- *   - A `RM_MAP_MEMORY` line with a non-zero status in the kernel log at the failure names a CPU mapping through BAR1
- *     as the refused request, an `RM_ALLOC` or `RM_CONTROL` line another one. These lines are rate limited and need
+ *   - A non-zero status for `RM_MAP_MEMORY`, `RM_ALLOC` or `RM_CONTROL` identifies a failed ioctl. For
+ *     `RM_MAP_MEMORY`, check the mapping target and failure path before attributing it to BAR1. Client or handle
+ *     validation and system memory mappings can produce the same log entry. These lines are rate limited and need
  *     runtime_engines. "uptime" is the failed attempt's time on the clock of the kernel log, to within its drift.
- *   - --ballast-mib N holds N MiB of video memory from before the first encoder. A lower count is a sign that the limit
- *     depends on where the encoder's allocations land only if "fb_used" at the failure is still far below "fb_total".
+ *   - --ballast-mib N holds N MiB of video memory from before the first encoder. A lower count with "fb_used"
+ *     still far below "fb_total" shows sensitivity to ballast. Allocation placement and a shared allocation
+ *     budget could both explain the drop.
  */
 #include <dlfcn.h>
 #include <stdint.h>
