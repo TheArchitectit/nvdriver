@@ -46,20 +46,10 @@ def _collect_unreaped(
         while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise subprocess.TimeoutExpired(
-                    cmd,
-                    timeout,
-                    output=b"".join(chunks["stdout"]),
-                    stderr=b"".join(chunks["stderr"]),
-                )
+                break
             events = sel.select(timeout=remaining)
             if not events:
-                raise subprocess.TimeoutExpired(
-                    cmd,
-                    timeout,
-                    output=b"".join(chunks["stdout"]),
-                    stderr=b"".join(chunks["stderr"]),
-                )
+                break
             for key, _ in events:
                 data = os.read(key.fd, 65536)
                 if not data:
@@ -67,8 +57,10 @@ def _collect_unreaped(
                 else:
                     chunks[key.data].append(data)
 
+        pending = bool(sel.get_map())
+
     remaining = max(0.0, deadline - time.monotonic())
-    if not _wait_leader_unreaped(proc.pid, remaining):
+    if pending or not _wait_leader_unreaped(proc.pid, remaining):
         raise subprocess.TimeoutExpired(
             cmd,
             timeout,
@@ -81,40 +73,61 @@ def _collect_unreaped(
 
 
 def _run_isolated(
-    cmd: list[str], *, timeout: float, grace: float = TERM_GRACE
+    cmd: list[str], *, timeout: float, grace: float = TERM_GRACE, capture_stderr: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    cancelled = False
+    collecting = False
+
+    def terminate(signum, frame):
+        nonlocal cancelled
+        cancelled = True
+        if collecting:
+            raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        stdout, stderr = _collect_unreaped(proc, cmd, timeout)
-    except BaseException:
+        # Defer cancellation during spawn until we own the process group.
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture_stderr else None,
+            start_new_session=True,
+        )
         try:
+            collecting = True
+            if cancelled:
+                raise SystemExit(128 + signal.SIGTERM)
+            stdout, stderr = _collect_unreaped(proc, cmd, timeout)
+            collecting = False
+        except BaseException:
+            collecting = False
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            _wait_leader_unreaped(proc.pid, grace)
-        finally:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        raise
-    for stream in (proc.stdout, proc.stderr):
-        if stream is not None:
-            stream.close()
-    proc.wait()
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                _wait_leader_unreaped(proc.pid, grace)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        proc.wait()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    if cancelled:
+        raise SystemExit(128 + signal.SIGTERM)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
@@ -532,7 +545,7 @@ def main(report_path: str | os.PathLike[str] | None = None) -> int:
         if res.returncode != 0:
             return failed("C probe failed to compile", gcc_stderr=res.stderr)
         try:
-            probe_res = _run_isolated([exe], timeout=PROBE_TIMEOUT)
+            probe_res = _run_isolated([exe], timeout=PROBE_TIMEOUT, capture_stderr=False)
             if probe_res.returncode != 0:
                 raise subprocess.CalledProcessError(
                     probe_res.returncode, [exe], probe_res.stdout, probe_res.stderr

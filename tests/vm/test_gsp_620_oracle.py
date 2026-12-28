@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -326,7 +327,8 @@ class GspOracleTests(unittest.TestCase):
         try:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
         except FileNotFoundError:
-            return False
+            # Without procfs, rely on the next PID existence check.
+            return True
         rparen = stat.rfind(")")
         if rparen != -1:
             fields = stat[rparen + 2 :].split()
@@ -343,8 +345,14 @@ class GspOracleTests(unittest.TestCase):
         return not self._is_pid_running(pid)
 
     def test_interrupt_after_leader_exit_kills_pipe_holding_descendant(self):
+        for exception in (KeyboardInterrupt, SystemExit):
+            with self.subTest(exception=exception):
+                self._check_interrupt_after_leader_exit(exception)
+
+    def _check_interrupt_after_leader_exit(self, exception):
         self.root.mkdir(parents=True, exist_ok=True)
         worker_pid_file = self.root / "pipe_holder.pid"
+        worker_pid_file.unlink(missing_ok=True)
         worker_code = (
             f"import os, pathlib, signal, time; "
             f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
@@ -366,18 +374,25 @@ class GspOracleTests(unittest.TestCase):
                 ):
                     break
                 time.sleep(0.02)
+            else:
+                self.fail("worker readiness and leader exit were not confirmed")
+            if exception is SystemExit:
+                signal.raise_signal(signal.SIGTERM)
+                self.fail("SIGTERM did not interrupt collection")
             raise KeyboardInterrupt()
 
+        previous = signal.getsignal(signal.SIGTERM)
         with (
             patch.object(oracle, "_collect_unreaped", side_effect=interrupt_after_leader_exits),
-            self.assertRaises(KeyboardInterrupt),
+            self.assertRaises(exception),
         ):
             oracle._run_isolated([sys.executable, "-c", leader_code], timeout=5.0, grace=0.05)
 
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
         worker_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
         self.assertTrue(
             self._wait_pid_terminated(worker_pid),
-            "pipe-holding descendant must be killed on KeyboardInterrupt even after leader exits",
+            "pipe-holding descendant must be killed on cancellation even after leader exits",
         )
 
 
