@@ -14,12 +14,13 @@
  * Reading the result:
  *   - "stopped_at" null: all --max encoders initialised.
  *   - "samples" are [encoders, video memory used, BAR1 used] in bytes, from NVML, starting before the first encoder.
- *   - "alloc_after_rc" is a 16 MiB cuMemAlloc right after the failure. 0 means that video memory was not used up.
+ *   - "alloc_after_rc" is a 16 MiB cuMemAlloc right after the failure. 0 means that this much was still free; compare
+ *     "fb_used" with "fb_total" to see whether the card was nearly full.
  *   - A `RM_MAP_MEMORY` line with a non-zero status in the kernel log at the failure names a CPU mapping through BAR1
  *     as the refused request, an `RM_ALLOC` or `RM_CONTROL` line another one. These lines are rate limited and need
  *     runtime_engines. "uptime" is the failed attempt's time on the clock of the kernel log, to within its drift.
- *   - --ballast-mib N holds N MiB of video memory from before the first encoder. If the count then drops while
- *     "alloc_after_rc" stays 0, the limit depends on where in video memory the encoder's allocations land.
+ *   - --ballast-mib N holds N MiB of video memory from before the first encoder. A lower count is a sign that the limit
+ *     depends on where the encoder's allocations land only if "fb_used" at the failure is still far below "fb_total".
  */
 #include <dlfcn.h>
 #include <stdint.h>
