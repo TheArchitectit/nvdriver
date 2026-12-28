@@ -180,25 +180,52 @@ def _wait_leader_without_reap(pid, timeout):
         time.sleep(min(0.02, remaining))
 
 
-def stop_group(proc):
-    """TERM first so the build script's EXIT trap can clean up, then KILL before reaping the leader."""
-    # A wait interrupted after waitpid may have reaped the leader before updating returncode.
-    if proc.returncode is not None or not _wait_leader_without_reap(proc.pid, 0):
-        return
+def _force_kill_group(proc):
+    """Send SIGKILL to an owned process group and reap its leader with SIGINT masked."""
+    old_mask = None
+    if hasattr(signal, "pthread_sigmask"):
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        pass
-    else:
-        if _wait_leader_without_reap(proc.pid, TERM_GRACE):
+        if proc.returncode is None and _wait_leader_without_reap(proc.pid, 0):
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
+            try:
+                proc.wait(timeout=TERM_GRACE)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if old_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def stop_group(proc):
+    """TERM first so the build script's EXIT trap can clean up, then KILL before reaping the leader."""
+    # A wait interrupted after waitpid may have reaped the leader before updating returncode.
+    if proc.returncode is not None:
+        return
     try:
-        proc.wait(timeout=TERM_GRACE)
-    except subprocess.TimeoutExpired:
-        pass
+        if not _wait_leader_without_reap(proc.pid, 0):
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        else:
+            if _wait_leader_without_reap(proc.pid, TERM_GRACE):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=TERM_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+    except BaseException:
+        # A Ctrl-C during timeout cleanup or a second Ctrl-C during grace escalates straight to SIGKILL.
+        _force_kill_group(proc)
+        raise
 
 
 class ArchiveBuildTests(unittest.TestCase):
@@ -392,6 +419,25 @@ class ArchiveBuildTests(unittest.TestCase):
             with mock.patch("os.waitid", side_effect=wait_results), mock.patch("os.killpg") as killpg:
                 stop_group(proc)
             self.assertEqual(killpg.call_args_list, expected)
+
+    def test_stop_group_escalates_to_sigkill_when_interrupted_during_cleanup(self):
+        for case, wait_results, expected_sigs in (
+            ("before_sigterm", [KeyboardInterrupt, None], [signal.SIGKILL]),
+            ("during_grace", [None, KeyboardInterrupt, None], [signal.SIGTERM, signal.SIGKILL]),
+        ):
+            with self.subTest(case=case):
+                proc = mock.Mock(pid=4242, returncode=None)
+                with (
+                    mock.patch("os.waitid", side_effect=wait_results),
+                    mock.patch("os.killpg") as killpg,
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    stop_group(proc)
+                self.assertEqual(
+                    killpg.call_args_list,
+                    [mock.call(proc.pid, sig) for sig in expected_sigs],
+                )
+                proc.wait.assert_called_once_with(timeout=TERM_GRACE)
 
     def test_unverified_module_preserves_previous_archive(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
