@@ -39,6 +39,7 @@ class VramOvercommit(unittest.TestCase):
                 redirect_stdout(StringIO()),
             ):
                 start.return_value.wait.return_value = 0
+                start.return_value.poll.return_value = None
                 self.assertEqual(runner.main(), failed)
 
     def test_environment_pins_one_gpu(self):
@@ -52,6 +53,23 @@ class VramOvercommit(unittest.TestCase):
             self.assertEqual(runner.environment()["uuid"], self.gpu)
             for call in smi.call_args_list[1:]:
                 self.assertEqual(call.args[1:3], ("-i", self.gpu))
+
+    def test_invalid_check_preserves_already_known_helper_exit(self):
+        for status in (7, None):
+            with (
+                self.subTest(status=status),
+                patch.object(subprocess, "Popen") as start,
+                patch.object(runner.Program, "line", side_effect=[
+                    {"event": "filled", "held_mib": 64}, {"event": "checked"},
+                ]),
+            ):
+                start.return_value.poll.return_value = status
+                result = runner.together("helper", ["cuda"], gpu=self.gpu)
+                self.assertEqual(result["error"], "helper did not report a valid data check")
+                expected = {"event": "filled", "held_mib": 64}
+                if status is not None:
+                    expected["exit"] = status
+                self.assertEqual(result["programs"], [expected])
 
     def test_helpers_get_the_same_uuid(self):
         with patch.object(subprocess, "Popen") as start, patch.object(runner.Program, "line", return_value={}):

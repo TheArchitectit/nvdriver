@@ -90,6 +90,9 @@ class Program:
         checked = self.line()
         count = checked.get("bad_chunks") if isinstance(checked, dict) else None
         if type(count) is not int or count < 0 or checked.get("event") != "checked":
+            status = self.process.poll()
+            if status is not None:
+                self.result["exit"] = status
             raise RuntimeError("helper did not report a valid data check")
         self.result |= checked
         del self.result["event"]
