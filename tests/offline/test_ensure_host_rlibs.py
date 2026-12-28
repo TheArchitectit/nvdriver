@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 120
@@ -30,6 +32,10 @@ def _wait_leader_without_reap(pid: int, timeout: float) -> None:
             if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
                 return
         except ChildProcessError:
+            return
+        except (AttributeError, NotImplementedError, OSError):
+            # Keep the leader unreaped for the full grace period without waitid.
+            time.sleep(max(0, deadline - time.monotonic()))
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -57,6 +63,38 @@ def _stop_group(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+_active_groups: set[subprocess.Popen[str]] = set()
+
+
+@contextmanager
+def _forward_sigterm():
+    # Only the main thread can install handlers. It also wraps the worker pool.
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous = signal.getsignal(signal.SIGTERM)
+    if previous != signal.SIG_DFL:
+        yield
+        return
+
+    def terminate(signum, frame):
+        for proc in _active_groups.copy():
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signum)
+                except ProcessLookupError:
+                    pass
+        signal.signal(signum, previous)
+        signal.raise_signal(signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _run(
     cmd: list[str],
     *,
@@ -70,16 +108,19 @@ def _run(
             raise ValueError("stdout and stderr arguments may not be used with capture_output.")
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.PIPE
-    proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except BaseException:
-        _stop_group(proc)
-        raise
-    finally:
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                stream.close()
+    with _forward_sigterm():
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        _active_groups.add(proc)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:
+            _stop_group(proc)
+            raise
+        finally:
+            _active_groups.discard(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
     result = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     if check:
         result.check_returncode()
@@ -718,7 +759,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 )
                 return proc.stdout.strip()
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            with _forward_sigterm(), concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 results = list(pool.map(lambda _: run_once(), range(4)))
 
             self.assertEqual(len(set(results)), 1)
@@ -909,6 +950,25 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 ["bash", "-n", str(ROOT / rel)], capture_output=True, text=True
             )
             self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")
+
+    def test_timeout_without_waitid(self) -> None:
+        with mock.patch.object(os, "waitid", side_effect=AttributeError, create=True):
+            with mock.patch.dict(globals(), TERM_GRACE=0.2):
+                with mock.patch.object(os, "killpg", wraps=os.killpg) as killpg:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        _run(["sleep", "60"], timeout=0.1)
+        killpg.assert_called_with(mock.ANY, signal.SIGKILL)
+
+    def test_run_forwards_sigterm(self) -> None:
+        if signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+            self.skipTest("requires default SIGTERM disposition")
+        with mock.patch.object(signal, "raise_signal") as terminate:
+            result = _run(
+                ["sh", "-c", 'kill -TERM "$1"; exec sleep 60', "_", str(os.getpid())],
+                timeout=5,
+            )
+        terminate.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual(result.returncode, -signal.SIGTERM)
 
     @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
     def test_run_timeout_terminates_descendant_process_group(self) -> None:
