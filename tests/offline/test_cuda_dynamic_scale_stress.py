@@ -125,13 +125,16 @@ CUresult cuModuleLoadData(CUmodule *mod, const void *img) {
     track_add(&g_mod_track, *mod);
     return 0;
 }
-CUresult cuModuleUnload(CUmodule mod) {
-    track_remove(&g_mod_track, mod);
+static CUresult destroy_bound_handle(HandleTrack *track, void *handle, int *count, const char *failure) {
+    track_remove(track, handle);
     if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
-    g_mod_d++;
-    int at = env_int("FAIL_MOD_UNLOAD_AT");
-    if (at && g_mod_d == at) return 700;
+    (*count)++;
+    int at = env_int(failure);
+    if (at && *count == at) return 700;
     return 0;
+}
+CUresult cuModuleUnload(CUmodule mod) {
+    return destroy_bound_handle(&g_mod_track, mod, &g_mod_d, "FAIL_MOD_UNLOAD_AT");
 }
 CUresult cuModuleGetFunction(CUfunction *fn, CUmodule mod, const char *name) {
     (void)mod;
@@ -173,12 +176,7 @@ CUresult cuStreamCreate(CUstream *s, unsigned int flags) {
     return 0;
 }
 CUresult cuStreamDestroy_v2(CUstream s) {
-    track_remove(&g_stream_track, s);
-    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
-    g_stream_d++;
-    int at = env_int("FAIL_STREAM_DESTROY_AT");
-    if (at && g_stream_d == at) return 700;
-    return 0;
+    return destroy_bound_handle(&g_stream_track, s, &g_stream_d, "FAIL_STREAM_DESTROY_AT");
 }
 CUresult cuStreamSynchronize(CUstream s) { (void)s; return 0; }
 CUresult cuEventCreate(CUevent *e, unsigned int flags) {
@@ -188,12 +186,7 @@ CUresult cuEventCreate(CUevent *e, unsigned int flags) {
     return 0;
 }
 CUresult cuEventDestroy_v2(CUevent e) {
-    track_remove(&g_ev_track, e);
-    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
-    g_ev_d++;
-    int at = env_int("FAIL_EV_DESTROY_AT");
-    if (at && g_ev_d == at) return 700;
-    return 0;
+    return destroy_bound_handle(&g_ev_track, e, &g_ev_d, "FAIL_EV_DESTROY_AT");
 }
 CUresult cuEventRecord(CUevent e, CUstream s) { (void)e; (void)s; return 0; }
 CUresult cuEventSynchronize(CUevent e) { (void)e; return 0; }
@@ -325,7 +318,13 @@ class CudaDynamicScaleStressTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 1)
                 self.assertFalse(report["passed"])
                 self.assertEqual(report["rc_teardown"], 700)
+                self.assertEqual(report["cu_result"], 700)
                 self.assertEqual(report["failed_step"], want_step)
+                self.assertEqual(report["managed_ranges_total"], 0 if want_step == "phase1_free" else 48)
+                contexts = 24 if want_step.startswith("phase3_") else 0
+                self.assertEqual(report["total_contexts"], contexts)
+                self.assertEqual(report["total_streams"], contexts * 2)
+                self.assertEqual(report["total_events"], contexts * 8)
                 self._assert_all_balanced(res.stderr)
 
     def test_failed_ctx_bind_skips_ctx_ops_destroys_contexts_and_skips_later_phases(self) -> None:
@@ -341,11 +340,15 @@ class CudaDynamicScaleStressTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 1)
                 self.assertFalse(report["passed"])
                 self.assertEqual(report["rc_teardown"], 701)
+                self.assertEqual(report["cu_result"], 701)
                 self.assertEqual(report["failed_step"], want_step)
                 f = self._counters(res.stderr)
                 self.assertEqual(f["ctx"], want_ctx, f)
                 self.assertEqual(f["mem"], want_mem, f)
                 self.assertEqual(f["mod"], want_mod, f)
+                if want_step == "phase3_cleanup_ctx":
+                    self.assertEqual(f["stream"], "48/46", f)
+                    self.assertEqual(f["ev"], "192/184", f)
                 self.assertEqual(f["bad_after_ctx"], "0/0", f)
                 for key in ("live_ctx", "invalid_ctx_d", "invalid_mod_d",
                             "invalid_stream_d", "invalid_ev_d"):

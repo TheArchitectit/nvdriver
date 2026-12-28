@@ -257,7 +257,9 @@ int main(int argc, char **argv) {
     }
 
     /* Phase 2: 48 simultaneous Managed Memory ranges (> old MAX_MANAGED_RANGES=32) */
+    int managed_ranges_total = 0;
     if (rc_teardown == 0) {
+        managed_ranges_total = MANAGED_RANGES_TOTAL;
         CUdeviceptr managed_bufs[MANAGED_RANGES_TOTAL];
         for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
             int g = i % gpu_count;
@@ -335,7 +337,9 @@ int main(int argc, char **argv) {
     CUevent events[CONCURRENT_CTXS_PER_WAVE][EVENTS_PER_CTX];
     CUdeviceptr ctx_bufs[CONCURRENT_CTXS_PER_WAVE];
 
+    int total_contexts = 0;
     for (int wave = 0; wave < CTX_WAVES && rc_teardown == 0; wave++) {
+        total_contexts += CONCURRENT_CTXS_PER_WAVE;
         for (int i = 0; i < CONCURRENT_CTXS_PER_WAVE; i++) {
             int c = wave * CONCURRENT_CTXS_PER_WAVE + i;
             int g = i % gpu_count;
@@ -411,14 +415,14 @@ int main(int argc, char **argv) {
            "\"concurrent_contexts_per_wave\":%d,\"total_contexts\":%d,\"total_streams\":%d,"
            "\"total_events\":%d,\"digest\":\"0x%016llx\",\"rc_teardown\":%d",
            passed ? "true" : "false",
-           gpu_count, SMALL_BUFS_TOTAL, MANAGED_RANGES_TOTAL,
-           CONCURRENT_CTXS_PER_WAVE, CONCURRENT_CTXS_PER_WAVE * CTX_WAVES,
-           CONCURRENT_CTXS_PER_WAVE * CTX_WAVES * STREAMS_PER_CTX,
-           CONCURRENT_CTXS_PER_WAVE * CTX_WAVES * EVENTS_PER_CTX,
+           gpu_count, SMALL_BUFS_TOTAL, managed_ranges_total,
+           CONCURRENT_CTXS_PER_WAVE, total_contexts,
+           total_contexts * STREAMS_PER_CTX,
+           total_contexts * EVENTS_PER_CTX,
            (unsigned long long)digest,
            rc_teardown);
     if (teardown_step) {
-        printf(",\"failed_step\":\"%s\"", teardown_step);
+        printf(",\"failed_step\":\"%s\",\"cu_result\":%d", teardown_step, rc_teardown);
     }
     printf("}\n");
     dlclose(lib);
