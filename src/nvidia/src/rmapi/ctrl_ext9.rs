@@ -861,6 +861,9 @@ mod tests {
         assert_eq!(le::get::u64(&d103, 16), Some(u64::MAX));
         assert_eq!(d103[24], 0);
         assert_eq!(le::get::u32(&d103, 28), Some(0xffff_ffff));
+        assert_eq!(&d103[0..8], &[0x55; 8]);
+        assert_eq!(&d103[14..16], &[0x55; 2]);
+        assert_eq!(&d103[25..28], &[0x55; 3]);
 
         assert_eq!(
             dispatch(CMD_DISP73_0105, &mut [0u8; 15]),
@@ -868,10 +871,12 @@ mod tests {
         );
         let mut d105 = [0xaa; 16];
         le::set::u32(&mut d105, 4, 8);
+        let before_invalid = d105;
         assert_eq!(
             dispatch(CMD_DISP73_0105, &mut d105),
             Some(status::INVALID_ARGUMENT)
         );
+        assert_eq!(d105, before_invalid);
         le::set::u32(&mut d105, 4, 7);
         assert_eq!(dispatch(CMD_DISP73_0105, &mut d105), Some(status::OK));
         assert_eq!(le::get::u32(&d105, 12), Some(0));
@@ -1080,11 +1085,19 @@ mod tests {
         }
 
         // Static status groups and unknown command
-        assert_eq!(dispatch(CMD_DISP73_0104, &mut []), Some(status::INVALID_ARGUMENT));
-        assert_eq!(dispatch(CMD_DISP73_011D, &mut []), Some(status::INVALID_STATE));
-        assert_eq!(dispatch(CMD_DISP73_0151, &mut []), Some(status::NOT_SUPPORTED));
+        assert_eq!(
+            dispatch(CMD_DISP73_0104, &mut []),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_011D, &mut []),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_0151, &mut []),
+            Some(status::NOT_SUPPORTED)
+        );
         assert_eq!(dispatch(CMD_DISP73_0122, &mut []), Some(status::OK));
         assert_eq!(dispatch(0xdead_beef, &mut []), None);
     }
 }
-
