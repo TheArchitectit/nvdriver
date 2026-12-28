@@ -140,21 +140,21 @@ class CargoTestRunnersTest(unittest.TestCase):
             leader_pid_file = tmp_path / "leader.pid"
             desc_pid_file = tmp_path / "desc.pid"
             fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
-            orig_wait_unreaped = runner._wait_leader_unreaped
+            original_select = runner.select.select
             received_timeouts: list[float | None] = []
             calls = 0
 
-            def wait_ready_then_timeout(pid, timeout):
+            def wait_ready_then_timeout(readers, writers, errors, timeout):
                 nonlocal calls
                 calls += 1
                 if calls == 1:
                     received_timeouts.append(timeout)
                     _wait_pid_file(leader_pid_file)
                     _wait_pid_file(desc_pid_file)
-                    return orig_wait_unreaped(pid, 0.05)
-                return orig_wait_unreaped(pid, timeout)
+                    return original_select(readers, writers, errors, 0.05)
+                return original_select(readers, writers, errors, timeout)
 
-            with mock.patch.object(runner, "_wait_leader_unreaped", side_effect=wait_ready_then_timeout):
+            with mock.patch.object(runner.select, "select", side_effect=wait_ready_then_timeout):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
             self.assertEqual(received_timeouts, [10])
@@ -173,28 +173,63 @@ class CargoTestRunnersTest(unittest.TestCase):
             leader_pid_file = tmp_path / "leader.pid"
             desc_pid_file = tmp_path / "desc.pid"
             fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
-            orig_wait_unreaped = runner._wait_leader_unreaped
+            original_select = runner.select.select
             calls = 0
 
-            def wait_with_sigints(pid, timeout):
+            def wait_with_sigints(readers, writers, errors, timeout):
                 nonlocal calls
                 calls += 1
                 if calls == 1:
                     _wait_pid_file(leader_pid_file)
                     _wait_pid_file(desc_pid_file)
                     os.kill(os.getpid(), signal.SIGINT)
-                    return orig_wait_unreaped(pid, timeout)
-                # Deliver a second SIGINT while cleanup is in progress; must not abort SIGKILL.
-                os.kill(os.getpid(), signal.SIGINT)
-                return orig_wait_unreaped(pid, timeout)
+                    return original_select(readers, writers, errors, timeout)
 
-            with mock.patch.object(runner, "_wait_leader_unreaped", side_effect=wait_with_sigints):
+            original_killpg = os.killpg
+
+            def interrupt_cleanup(group, sig):
+                if sig == signal.SIGTERM:
+                    os.kill(os.getpid(), signal.SIGINT)
+                original_killpg(group, sig)
+
+            with mock.patch.object(os, "killpg", side_effect=interrupt_cleanup), \
+                    mock.patch.object(runner.select, "select", side_effect=wait_with_sigints):
                 with self.assertRaises(KeyboardInterrupt):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
             leader_pid = _wait_pid_file(leader_pid_file)
             desc_pid = _wait_pid_file(desc_pid_file)
             self.assertTrue(_wait_pid_gone(leader_pid), "leader must be cleaned up on SIGINT")
             self.assertTrue(_wait_pid_gone(desc_pid), "second SIGINT during cleanup must not skip SIGKILL")
+
+    def test_cancel_after_cargo_reaped(self):
+        runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
+        for sig, exception in ((signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                leader = directory / "leader.pid"
+                descendant = directory / "desc.pid"
+                fake = _write_surviving_descendant_cargo(directory, leader, descendant)
+                original_select = runner.select.select
+
+                def cancel_at_result(*args):
+                    pid = _wait_pid_file(leader)
+                    _wait_pid_file(descendant)
+                    os.kill(pid, signal.SIGTERM)
+                    ready = original_select(*args)
+                    self.assertTrue(ready[0])
+                    os.kill(os.getpid(), sig)
+                    return ready
+
+                previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+                try:
+                    with mock.patch.object(os, "waitid", None, create=True), \
+                            mock.patch.object(runner.select, "select", side_effect=cancel_at_result):
+                        with self.assertRaises(exception):
+                            runner.run_cargo_test(str(fake), directory / "Cargo.toml", grace=0.1)
+                    self.assertEqual(signal.getsignal(signal.SIGCHLD), signal.SIG_IGN)
+                    self.assertTrue(_wait_pid_gone(_wait_pid_file(descendant)))
+                finally:
+                    signal.signal(signal.SIGCHLD, previous)
 
     def test_run_cargo_test_sigterm_cancels_isolated_group(self):
         with tempfile.TemporaryDirectory() as tmp:

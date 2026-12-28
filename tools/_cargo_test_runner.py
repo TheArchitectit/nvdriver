@@ -2,8 +2,11 @@
 """Process-group-isolated Cargo runner shared by host GPU test scripts."""
 
 import os
+import select
 import signal
+import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -11,48 +14,51 @@ CARGO_TEST_TIMEOUT = 300
 CARGO_KILL_GRACE = 5
 
 
-def _wait_leader_unreaped(pid, timeout):
-    """Wait until pid exits without reaping it; return True if exited, False on timeout."""
-    deadline = None if timeout is None else time.monotonic() + timeout
-    while True:
-        try:
-            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        except ChildProcessError:
-            return True
-        if res is not None:
-            return True
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            time.sleep(min(0.02, remaining))
-        else:
-            time.sleep(0.02)
+# Keep the group leader alive after Cargo is reaped until the caller releases
+# it. This pins the group ID throughout cancellation, even without waitid.
+_GROUP_LEADER = r"""
+import signal
+import socket
+import subprocess
+import sys
+
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+with socket.socket(fileno=int(sys.argv[1])) as channel:
+    try:
+        result = subprocess.run(sys.argv[2:], check=False)
+        channel.sendall(str(result.returncode).encode() + b"\n")
+    except OSError as exc:
+        channel.sendall(f"error:{exc.errno}\n".encode())
+    channel.recv(1)
+"""
 
 
 def _cleanup_process_group(proc, grace):
-    if proc.returncode is not None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    # Never reap the leader before the last group signal.
+    try:
+        if callable(getattr(os, "waitid", None)):
+            deadline = time.monotonic() + grace
+            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.02, remaining))
+        else:
+            time.sleep(grace)
+    except ChildProcessError:
         return
     try:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        _wait_leader_unreaped(proc.pid, grace)
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        deadline = time.monotonic() + grace
-        while proc.poll() is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                break
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CARGO_KILL_GRACE):
@@ -75,6 +81,7 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
             return
         _raise_signal(signum)
 
+    channel, child = socket.socketpair()
     proc = None
     try:
         defer_signals = True
@@ -84,26 +91,50 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
                 if prev is not signal.SIG_IGN:
                     prev_handlers[sig] = prev
                     signal.signal(sig, _on_signal)
-        proc = subprocess.Popen(cmd, start_new_session=True)
+        if in_main and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+            prev_handlers[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _GROUP_LEADER, str(child.fileno()), *cmd],
+            pass_fds=(child.fileno(),), start_new_session=True,
+        )
+        child.close()
         defer_signals = False
         if pending_signal is not None:
             _raise_signal(pending_signal)
-        if not _wait_leader_unreaped(proc.pid, timeout):
+        if not select.select([channel], [], [], timeout)[0]:
             raise subprocess.TimeoutExpired(cmd, timeout)
-        defer_signals = True
-        if pending_signal is not None:
-            _raise_signal(pending_signal)
-        proc.wait()
+        with channel.makefile("rb") as stream:
+            status = stream.readline()
+        if not status:
+            raise RuntimeError("Cargo group leader exited without reporting a result")
+        if status.startswith(b"error:"):
+            error = int(status[6:])
+            raise OSError(error, os.strerror(error), cargo)
+        returncode = int(status)
     except BaseException:
         defer_signals = True
         if proc is not None:
             _cleanup_process_group(proc, grace)
+            proc = None
         raise
     finally:
         defer_signals = True
-        for sig, prev in prev_handlers.items():
-            signal.signal(sig, prev)
-    if pending_signal is not None:
-        _raise_signal(pending_signal)
-    if proc.returncode != 0:
-        raise subprocess.CalledProcessError(proc.returncode, cmd)
+        try:
+            for sig, prev in prev_handlers.items():
+                if sig != signal.SIGCHLD:
+                    signal.signal(sig, prev)
+            if proc is not None and pending_signal is not None:
+                _raise_signal(pending_signal)
+        except BaseException:
+            if proc is not None and proc.returncode is None:
+                _cleanup_process_group(proc, grace)
+            raise
+        finally:
+            child.close()
+            channel.close()
+            if proc is not None:
+                proc.wait()
+            if signal.SIGCHLD in prev_handlers:
+                signal.signal(signal.SIGCHLD, prev_handlers[signal.SIGCHLD])
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, cmd)

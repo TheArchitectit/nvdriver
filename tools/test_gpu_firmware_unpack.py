@@ -5,6 +5,8 @@ import shutil
 import sys
 import tempfile, zlib, random, json, hashlib, os
 
+# Each standalone script needs this bootstrap when loaded by file path
+# before the shared tools module is importable.
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
