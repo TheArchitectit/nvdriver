@@ -8,6 +8,32 @@ from threading import current_thread, main_thread
 import time
 
 
+@contextmanager
+def termination_as_exit():
+    """Unwind on termination signals so the private child group can be killed."""
+    if current_thread() is not main_thread():
+        yield
+        return
+    installed = []
+    exiting = False
+
+    def terminate(signum, _frame):
+        nonlocal exiting
+        if not exiting:
+            exiting = True
+            raise SystemExit(128 + signum)
+
+    try:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, terminate)
+                installed.append(signum)
+        yield
+    finally:
+        for signum in installed:
+            signal.signal(signum, signal.SIG_DFL)
+
+
 def _owns_group(proc, error):
     if proc.returncode is not None:
         return False
