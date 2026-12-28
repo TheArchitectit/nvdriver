@@ -702,9 +702,9 @@ def managed_untouched(cu, reps, trial, size):
                 ptr = cu.get(DEVICE_PTR, "cuMemAllocManaged", size, MEM_ATTACH_GLOBAL)
                 try:
                     alloc_us = elapsed_us(start)
+                    sample("managed_untouched_alloc_us", alloc_us, size)
                 finally:
                     free_us = time_call(cu, "cuMemFree_v2", ptr)
-                sample("managed_untouched_alloc_us", alloc_us, size)
                 sample("managed_untouched_free_us", free_us, size)
 
 
