@@ -816,10 +816,7 @@ mod tests {
         let mut prec = [0u8; 28];
         put_u32(&mut prec, 0, 9);
         put_u32(&mut prec, 16, 1);
-        assert_eq!(
-            dispatch(CMD_DIAG_0506, &mut prec),
-            Some(NvStatus(0xffff))
-        );
+        assert_eq!(dispatch(CMD_DIAG_0506, &mut prec), Some(NvStatus(0xffff)));
         // Each invalid argument clause
         for (off, val) in [(4usize, 1u32), (0, 3), (24, 3)] {
             let mut bad = [0u8; 28];
@@ -858,10 +855,7 @@ mod tests {
             dispatch(CMD_DIAG_0703, &mut [0u8]),
             Some(status::INVALID_STATE)
         );
-        assert_eq!(
-            dispatch(CMD_DIAG_0703, &mut [1u8]),
-            Some(NvStatus(0x2c))
-        );
+        assert_eq!(dispatch(CMD_DIAG_0703, &mut [1u8]), Some(NvStatus(0x2c)));
 
         // diag_0704
         assert_eq!(
@@ -874,10 +868,7 @@ mod tests {
         assert_eq!(get_u32(&d704, 4), 0);
         put_u32(&mut d704, 0, 2);
         put_u32(&mut d704, 4, 0x1234);
-        assert_eq!(
-            dispatch(CMD_DIAG_0704, &mut d704),
-            Some(NvStatus(0x2c))
-        );
+        assert_eq!(dispatch(CMD_DIAG_0704, &mut d704), Some(NvStatus(0x2c)));
         assert_eq!(get_u32(&d704, 4), 0x1234);
     }
 
@@ -951,7 +942,10 @@ mod tests {
         );
         let mut b117 = [0x77; 12];
         assert_eq!(dispatch(CMD_VGPUCFG_0117, &mut b117), Some(status::OK));
-        assert_eq!((get_u32(&b117, 0), get_u32(&b117, 4), get_u32(&b117, 8)), (0, 1, 0));
+        assert_eq!(
+            (get_u32(&b117, 0), get_u32(&b117, 4), get_u32(&b117, 8)),
+            (0, 1, 0)
+        );
 
         assert_eq!(
             dispatch(CMD_VGPUCFG_0118, &mut [0u8; 7]),
@@ -1007,14 +1001,38 @@ mod tests {
         // Representative static status groups & zero_and_return & unknown
         assert_eq!(dispatch(CMD_DIAG_0702, &mut []), Some(NvStatus(0x2c)));
         assert_eq!(dispatch(CMD_VGPUCFG_011A, &mut []), Some(NvStatus(0x38)));
-        assert_eq!(dispatch(CMD_GSYNC_0150, &mut []), Some(status::INVALID_ARGUMENT));
-        assert_eq!(dispatch(CMD_GSYNC_0102, &mut []), Some(status::INVALID_DEVICE));
-        assert_eq!(dispatch(CMD_TSG_0104, &mut []), Some(status::INVALID_OBJECT));
-        assert_eq!(dispatch(CMD_DBG_040F, &mut []), Some(status::INVALID_PARAM_STRUCT));
-        assert_eq!(dispatch(CMD_PROF_0202, &mut []), Some(status::INVALID_REQUEST));
-        assert_eq!(dispatch(CMD_GRCTX_0104, &mut []), Some(status::INVALID_STATE));
-        assert_eq!(dispatch(CMD_GRCTX_0101, &mut []), Some(status::NOT_SUPPORTED));
-        assert_eq!(dispatch(CMD_VGPUCFG_0101, &mut []), Some(status::OBJECT_NOT_FOUND));
+        assert_eq!(
+            dispatch(CMD_GSYNC_0150, &mut []),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            dispatch(CMD_GSYNC_0102, &mut []),
+            Some(status::INVALID_DEVICE)
+        );
+        assert_eq!(
+            dispatch(CMD_TSG_0104, &mut []),
+            Some(status::INVALID_OBJECT)
+        );
+        assert_eq!(
+            dispatch(CMD_DBG_040F, &mut []),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            dispatch(CMD_PROF_0202, &mut []),
+            Some(status::INVALID_REQUEST)
+        );
+        assert_eq!(
+            dispatch(CMD_GRCTX_0104, &mut []),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(
+            dispatch(CMD_GRCTX_0101, &mut []),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_0101, &mut []),
+            Some(status::OBJECT_NOT_FOUND)
+        );
         assert_eq!(dispatch(CMD_SUBBIN_010D, &mut []), Some(status::OK));
 
         let mut z4 = [0xffu8; 4];
@@ -1027,4 +1045,3 @@ mod tests {
         assert_eq!(dispatch(0xdead_beef, &mut []), None);
     }
 }
-
