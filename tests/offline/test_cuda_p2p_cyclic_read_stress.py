@@ -380,7 +380,10 @@ class CudaP2pCyclicReadStressTests(unittest.TestCase):
         self.assertEqual(report["total_ff_timeouts"], 0)
         self.assertEqual(report["total_mismatches"], 8 * 131072)
         self.assertEqual(report["per_gpu_mismatches"], [8 * 131072, 0])
-        self.assertEqual(report["per_gpu_digests"], [clean["per_gpu_digests"][1]] * 2)
+        # In the clean run each GPU reads the other GPU's source.
+        gpu1_source, gpu0_source = clean["per_gpu_digests"]
+        self.assertNotEqual(gpu1_source, gpu0_source)
+        self.assertEqual(report["per_gpu_digests"], [gpu0_source, gpu0_source])
 
     def test_teardown_errors_are_reported_and_cleanup_completes(self) -> None:
         cases = [
