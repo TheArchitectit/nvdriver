@@ -326,9 +326,8 @@ class GspOracleTests(unittest.TestCase):
             return False
         try:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        except FileNotFoundError:
-            # Without procfs, rely on the next PID existence check.
-            return True
+        except (FileNotFoundError, ProcessLookupError):
+            return False
         rparen = stat.rfind(")")
         if rparen != -1:
             fields = stat[rparen + 2 :].split()

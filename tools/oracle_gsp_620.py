@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare the selected NVIDIA open-module headers with nvdriver's 620 constants."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -67,8 +68,8 @@ def _collect_unreaped(
             output=b"".join(chunks["stdout"]),
             stderr=b"".join(chunks["stderr"]),
         )
-    stdout = b"".join(chunks["stdout"]).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    stderr = b"".join(chunks["stderr"]).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    stdout = io.TextIOWrapper(io.BytesIO(b"".join(chunks["stdout"]))).read()
+    stderr = io.TextIOWrapper(io.BytesIO(b"".join(chunks["stderr"]))).read()
     return stdout, stderr
 
 
@@ -99,6 +100,8 @@ def _run_isolated(
                 raise SystemExit(128 + signal.SIGTERM)
             stdout, stderr = _collect_unreaped(proc, cmd, timeout)
             collecting = False
+            if cancelled:
+                raise SystemExit(128 + signal.SIGTERM)
         except BaseException:
             collecting = False
             try:
@@ -119,6 +122,8 @@ def _run_isolated(
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
+            if cancelled:
+                raise SystemExit(128 + signal.SIGTERM)
             raise
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
