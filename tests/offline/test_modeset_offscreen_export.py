@@ -9,8 +9,13 @@ functions against a mock RM that counts references.
 
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _modeset_source import extract_function  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -23,7 +28,6 @@ MODESET_FUNCS = (
     "static int kms_export_dmabuf_sgt_fd(",
 )
 DRM_FUNCS = (
-    "struct nv_rs_drm_nvkms_sgt_rel {",
     "static void nv_rs_drm_nvkms_sgt_release(",
     "static int nv_rs_export_nvkms_sysmem_pages(",
     "static int nv_rs_ioctl_gem_export_nvkms_memory(",
@@ -66,7 +70,7 @@ typedef u64 dma_addr_t;
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
-#define kfree free
+
 #define atomic64_inc_return(p) (++*(p))
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
@@ -76,7 +80,7 @@ typedef u64 dma_addr_t;
 #define NEVER(name) static int name() { printf("unexpected call: " #name "\n"); exit(1); }
 
 struct page { int dummy; };
-struct sg_table { struct page *const *pages; };
+struct sg_table { struct page *const *pages; u32 count; };
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
 struct module { int refs; };
@@ -124,6 +128,29 @@ static struct { u32 handle; int refs; void (*release)(void *); void *priv; struc
 static struct { int calls; u32 client, type, dev, parent, handle, fd; } export;
 static struct { u32 handle; struct page **pages; u32 count; } registered;
 static int dma_maps;
+static struct sg_table *live_sgt;
+static bool sg_entries_live;
+static void *live_rel;
+
+static void *alloc_rel(size_t size)
+{
+    CHECK(!live_rel);
+    live_rel = calloc(1, size);
+    CHECK(live_rel);
+    return live_rel;
+}
+
+static void kfree(void *ptr)
+{
+    if (ptr && ptr == live_sgt) {
+        CHECK(!sg_entries_live);
+        live_sgt = NULL;
+    } else {
+        CHECK(ptr && ptr == live_rel);
+        live_rel = NULL;
+    }
+    free(ptr);
+}
 
 static int ida_alloc_range(struct ida *i, int lo, int hi, int fl)
 {
@@ -183,7 +210,9 @@ static int nv_rs_rmapi_register_external_sgt(u32 client, u32 dev, u32 h, u32 gpu
                                              void (*release)(void *), void *priv,
                                              struct module *owner)
 {
-    (void)client; (void)dev; (void)gpu; (void)size;
+    (void)client; (void)dev; (void)gpu;
+    if (size != sgt->count * PAGE_SIZE)
+        return -EINVAL;
     if (fail_register_sgt)
         return -ENOMEM;
     ext.handle = h; ext.refs = 1; ext.release = release; ext.priv = priv; ext.owner = owner;
@@ -223,7 +252,11 @@ static struct sg_table *drm_prime_pages_to_sg(struct drm_device *d, struct page 
 {
     struct sg_table *sgt = calloc(1, sizeof(*sgt));
 
-    (void)d; (void)n;
+    (void)d;
+    CHECK(sgt && !live_sgt);
+    live_sgt = sgt;
+    sg_entries_live = true;
+    sgt->count = n;
     sgt->pages = pages;
     return sgt;
 }
@@ -231,7 +264,10 @@ static int dma_map_sgtable(struct device *d, struct sg_table *s, int dir, int at
 { (void)d; (void)s; (void)dir; (void)attrs; dma_maps++; return 0; }
 static void dma_unmap_sgtable(struct device *d, struct sg_table *s, int dir, int attrs)
 { (void)d; (void)s; (void)dir; (void)attrs; dma_maps--; }
-static void sg_free_table(struct sg_table *s) { (void)s; }
+static void sg_free_table(struct sg_table *s) {
+    CHECK(s && s == live_sgt && sg_entries_live);
+    sg_entries_live = false;
+}
 static bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *p, const struct sg_table *s,
                                        struct page *const *pages, u32 n)
 { (void)p; (void)s; (void)pages; (void)n; return needs_sync; }
@@ -302,6 +338,7 @@ static void check_request(u32 fd)
 static void check_released(int slots)
 {
     CHECK(gem.base.refs == 1 && this_module.refs == 0 && dma_maps == 0);
+    CHECK(!live_sgt && !live_rel);
     CHECK(kms.fb_slot_ida.live == slots);
 }
 
@@ -336,6 +373,7 @@ int main(void)
     CHECK(ext.handle && export.handle == ext.handle && ext.pages == gem.kms_mem->pages);
     CHECK(ext.refs == 1 && gem.base.refs == 2 && this_module.refs == 1 && dma_maps == 1);
     CHECK(kms.fb_slot_ida.live == 0 && kms.fb_slot_ida.last_free == temporary_slot);
+    CHECK(live_sgt && sg_entries_live && live_rel && live_rel == ext.priv);
     ext_put(); /* close the descriptor */
     check_released(0);
 
@@ -369,21 +407,16 @@ int main(void)
 """
 
 
-def extract(source: str, signature: str) -> str:
-    """The definition that starts with `signature`, not a forward declaration of it."""
-    start = source.index("\n" + signature) + 1
-    while not signature.endswith("{") and source.index(";", start) < source.index("{", start):
-        start = source.index("\n" + signature, start) + 1
-    return source[start : source.index("\n}", start) + 2] + (";\n" if signature.endswith("{") else "\n")
-
-
 class OffscreenExport(unittest.TestCase):
     def test_offscreen_buffer_exports_to_an_rm_fd(self) -> None:
         modeset, drm = MODESET_C.read_text(encoding="utf-8"), DRM_C.read_text(encoding="utf-8")
+        start = drm.index("struct nv_rs_drm_nvkms_sgt_rel {")
+        release_context = drm[start : drm.index("\n};", start) + 3]
         code = "\n".join(
             [MOCK]
-            + [extract(modeset, f) for f in MODESET_FUNCS]
-            + [extract(drm, f) for f in DRM_FUNCS]
+            + [extract_function(modeset, f) for f in MODESET_FUNCS]
+            + ["#undef kzalloc\n#define kzalloc(sz, fl) alloc_rel(sz)", release_context]
+            + [extract_function(drm, f) for f in DRM_FUNCS]
             + [SCENARIOS]
         )
         with tempfile.TemporaryDirectory() as tmp:
