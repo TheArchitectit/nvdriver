@@ -1,6 +1,6 @@
 """Check VRAM runner failures without probing a GPU or building the helper."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
@@ -19,6 +19,27 @@ import vram_overcommit as runner  # noqa: E402
 
 class VramOvercommit(unittest.TestCase):
     gpu = "GPU-12345678-9abc-4def-8123-456789abcdef"
+
+    def test_requires_successful_data_check_even_with_zero_helper_exit(self):
+        cases = (
+            ({"event": "checked", "bad_chunks": 0}, False),
+            ({"event": "filled", "bad_chunks": 0}, True),
+            ({"event": "checked"}, True),
+            ({"event": "checked", "bad_chunks": False}, True),
+            ({"event": "checked", "bad_chunks": 1}, True),
+        )
+        for checked, failed in cases:
+            with (
+                self.subTest(checked=checked),
+                patch.object(sys, "argv", ["runner", "--only", "cuda"]),
+                patch.object(runner, "environment", return_value={"memory.total": "8000", "uuid": self.gpu}),
+                patch.object(runner, "run_process_group"),
+                patch.object(subprocess, "Popen") as start,
+                patch.object(runner.Program, "line", side_effect=[{"event": "filled", "held_mib": 64}, checked]),
+                redirect_stdout(StringIO()),
+            ):
+                start.return_value.wait.return_value = 0
+                self.assertEqual(runner.main(), failed)
 
     def test_environment_pins_one_gpu(self):
         listing = f"GPU 0: Example (UUID: {self.gpu})\n"

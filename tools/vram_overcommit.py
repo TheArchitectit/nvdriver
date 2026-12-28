@@ -87,7 +87,11 @@ class Program:
 
     def check(self):
         self.go_on()
-        self.result |= self.line()
+        checked = self.line()
+        count = checked.get("bad_chunks") if isinstance(checked, dict) else None
+        if type(count) is not int or count < 0 or checked.get("event") != "checked":
+            raise RuntimeError("helper did not report a valid data check")
+        self.result |= checked
         del self.result["event"]
 
     def finish(self):
@@ -163,7 +167,11 @@ def main():
         )
         for name, scenario in scenarios.items():
             r = results[name] = together(binary, *scenario, gpu=results["environment"]["uuid"])
-            failed |= "error" in r or any(p["exit"] for p in r["programs"]) or r.get("beside", {}).get("exit", 0) != 0
+            failed |= (
+                "error" in r
+                or any(p["exit"] or p["bad_chunks"] for p in r["programs"])
+                or r.get("beside", {}).get("exit", 0) != 0
+            )
             print(name, json.dumps(r), flush=True)
     if args.out:
         args.out.write_text(json.dumps(results, indent=1) + "\n")
