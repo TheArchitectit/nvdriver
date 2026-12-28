@@ -200,10 +200,10 @@ class OracleDisplayAdvancedE2eCleanupTests(unittest.TestCase):
             observed_state: list[str | None] = []
             calls = 0
 
-            def wait_and_hold_for_sigint(pid: int, grace: float) -> bool:
+            def wait_and_hold_for_sigint(pid: int, grace: float, check_cancel=None) -> bool:
                 nonlocal calls
                 calls += 1
-                exited = real_wait_unreaped(pid, grace)
+                exited = real_wait_unreaped(pid, grace, check_cancel)
                 if calls == 1 and exited:
                     _wait_pid_file(desc_pid_file)
                     leader_exited.set()
