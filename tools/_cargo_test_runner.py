@@ -2,7 +2,7 @@
 """Process-group-isolated Cargo runner shared by host GPU test scripts."""
 
 import os
-import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -61,10 +61,20 @@ def _cleanup_process_group(proc, grace):
         pass
 
 
+def _wait_readable(channel, timeout):
+    with selectors.DefaultSelector() as selector:
+        selector.register(channel, selectors.EVENT_READ)
+        return bool(selector.select(timeout=timeout))
+
+
 def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CARGO_KILL_GRACE):
     """Run `cargo test --manifest-path ...` in its own process group with timeout cleanup."""
     cmd = [cargo, "test", "--manifest-path", str(manifest_path)]
     in_main = threading.current_thread() is threading.main_thread()
+    if not in_main and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise RuntimeError(
+            "run_cargo_test cannot guarantee process-group cleanup from a worker thread while SIGCHLD is SIG_IGN"
+        )
     prev_handlers = {}
     defer_signals = False
     pending_signal = None
@@ -101,7 +111,7 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
         defer_signals = False
         if pending_signal is not None:
             _raise_signal(pending_signal)
-        if not select.select([channel], [], [], timeout)[0]:
+        if not _wait_readable(channel, timeout):
             raise subprocess.TimeoutExpired(cmd, timeout)
         with channel.makefile("rb") as stream:
             status = stream.readline()
