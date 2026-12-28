@@ -32,12 +32,10 @@ def _wait_leader_without_reap(pid: int, grace: float) -> bool:
             return True
         if time.monotonic() >= deadline:
             return False
-        time.sleep(0.05)
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
 
 def _stop_group(proc: subprocess.Popen[bytes], grace: float = TERM_GRACE) -> None:
-    if proc.returncode is not None:
-        return
     try:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -96,34 +94,47 @@ def _collect_unreaped(proc: subprocess.Popen[bytes], timeout: float) -> tuple[st
                     else:
                         err_chunks.append(chunk)
             else:
-                try:
-                    info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                except ChildProcessError:
+                if _wait_leader_without_reap(proc.pid, remaining):
                     break
-                if info is not None:
-                    break
-                time.sleep(min(0.02, remaining))
-    proc.wait()
     return _decode_text(b"".join(out_chunks)), _decode_text(b"".join(err_chunks))
 
 
 def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    cancelled = False
+    collecting = False
+
+    def terminate(signum, frame):
+        nonlocal cancelled
+        cancelled = True
+        if collecting:
+            raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        stdout, stderr = _collect_unreaped(proc, timeout)
-    except BaseException:
-        _stop_group(proc)
-        raise
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            collecting = True
+            if cancelled:
+                raise SystemExit(128 + signal.SIGTERM)
+            stdout, stderr = _collect_unreaped(proc, timeout)
+            return subprocess.CompletedProcess(cmd, proc.wait(), stdout, stderr)
+        except BaseException:
+            collecting = False
+            _stop_group(proc)
+            raise
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
     finally:
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                stream.close()
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        signal.signal(signal.SIGTERM, previous)
+        if cancelled:
+            raise SystemExit(128 + signal.SIGTERM)
 
 
 def _load_module():
@@ -283,6 +294,15 @@ class VerifyObjectTests(unittest.TestCase):
         self.assertIn("Rust object not found", proc.stderr)
 
     def test_timeout_kills_surviving_descendant_after_leader_exits(self) -> None:
+        self._check_group_cleanup(subprocess.TimeoutExpired)
+
+    def test_sigterm_cancels_verifier(self) -> None:
+        self._check_group_cleanup(SystemExit)
+
+    def test_interrupt_after_reap_cleans_up_group(self) -> None:
+        self._check_group_cleanup(KeyboardInterrupt)
+
+    def _check_group_cleanup(self, expected: type[BaseException]) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -295,16 +315,26 @@ class VerifyObjectTests(unittest.TestCase):
             )
             leader_code = (
                 f"import os, signal, subprocess, sys, time; "
+                f"signal.signal(signal.SIGTERM, lambda *_: os._exit(0)); "
                 f"subprocess.Popen([sys.executable, '-c', {desc_code!r}], "
                 f"stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-                f"signal.signal(signal.SIGTERM, lambda *_: os._exit(0)); "
                 f"time.sleep(60)"
             )
             received_timeouts: list[float] = []
             real_collect = _collect_unreaped
             spawned_pgids: list[int] = []
 
-            def wait_ready_then_timeout(proc: subprocess.Popen[bytes], timeout: float) -> tuple[str, str]:
+            real_killpg = os.killpg
+            leader_exits = []
+
+            def observe_signal(pgid, sig):
+                if sig == signal.SIGKILL and expected is not KeyboardInterrupt:
+                    info = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    if info is not None:
+                        leader_exits.append((info.si_code, info.si_status))
+                real_killpg(pgid, sig)
+
+            def wait_ready_then_cancel(proc: subprocess.Popen[bytes], timeout: float) -> tuple[str, str]:
                 spawned_pgids.append(proc.pid)
                 received_timeouts.append(timeout)
                 deadline = time.monotonic() + 5.0
@@ -312,14 +342,24 @@ class VerifyObjectTests(unittest.TestCase):
                     if desc_pid_file.exists() and desc_pid_file.read_text(encoding="utf-8").strip():
                         break
                     time.sleep(0.02)
+                if expected is SystemExit:
+                    signal.raise_signal(signal.SIGTERM)
+                if expected is KeyboardInterrupt:
+                    real_killpg(proc.pid, signal.SIGTERM)
+                    real_collect(proc, timeout)
+                    proc.wait()
+                    raise KeyboardInterrupt
                 return real_collect(proc, 0.05)
 
             desc_pid: int | None = None
             desc_confirmed_gone = False
             try:
-                with mock.patch(f"{__name__}._collect_unreaped", side_effect=wait_ready_then_timeout):
-                    with self.assertRaises(subprocess.TimeoutExpired):
+                with mock.patch(f"{__name__}._collect_unreaped", side_effect=wait_ready_then_cancel), \
+                        mock.patch.object(os, "killpg", side_effect=observe_signal):
+                    with self.assertRaises(expected):
                         _run_verify([sys.executable, "-c", leader_code], timeout=10)
+                if expected is not KeyboardInterrupt:
+                    self.assertEqual(leader_exits, [(os.CLD_EXITED, 0)])
                 self.assertEqual(received_timeouts, [10])
                 desc_pid = int(desc_pid_file.read_text(encoding="utf-8").strip())
 
