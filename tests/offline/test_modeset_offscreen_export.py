@@ -81,7 +81,7 @@ struct device { int dummy; };
 struct pci_dev { struct device dev; };
 struct module { int refs; };
 struct drm_file { int dummy; };
-struct ida { int live; int next; };
+struct ida { int live; int next; bool allocated[32]; u32 last_free; };
 struct nv_rs_modeset_vram_alloc { u64 vram_offset, bar1_phys, size, token; u8 pte_kind; };
 struct nv_rs_kms_memory {
     u64 handle_id, size; u32 page_count;
@@ -126,8 +126,22 @@ static struct { u32 handle; struct page **pages; u32 count; } registered;
 static int dma_maps;
 
 static int ida_alloc_range(struct ida *i, int lo, int hi, int fl)
-{ (void)hi; (void)fl; i->live++; return lo + i->next++; }
-static void ida_free(struct ida *i, u32 id) { (void)id; i->live--; }
+{
+    int id = lo + i->next++;
+    (void)fl;
+    CHECK(id >= 0 && id <= hi && (unsigned int)id < sizeof(i->allocated) / sizeof(i->allocated[0]));
+    CHECK(!i->allocated[id]);
+    i->allocated[id] = true;
+    i->live++;
+    return id;
+}
+static void ida_free(struct ida *i, u32 id)
+{
+    CHECK(id < sizeof(i->allocated) / sizeof(i->allocated[0]) && i->allocated[id]);
+    i->allocated[id] = false;
+    i->last_free = id;
+    i->live--;
+}
 
 static struct page *alloc_page(int fl) { (void)fl; return calloc(1, sizeof(struct page)); }
 static struct page *alloc_pages(int fl, unsigned int o) { (void)fl; (void)o; return NULL; }
@@ -316,11 +330,12 @@ int main(void)
     fail_register_pages = 1;
     new_offscreen_buffer();
     CHECK(gem.kms_mem->rm_mem_handle == 0 && kms.fb_slot_ida.live == 0);
+    u32 temporary_slot = 1U + kms.fb_slot_ida.next;
     CHECK(export_to(43) == 0);
     check_request(43);
     CHECK(ext.handle && export.handle == ext.handle && ext.pages == gem.kms_mem->pages);
     CHECK(ext.refs == 1 && gem.base.refs == 2 && this_module.refs == 1 && dma_maps == 1);
-    CHECK(kms.fb_slot_ida.live == 0);
+    CHECK(kms.fb_slot_ida.live == 0 && kms.fb_slot_ida.last_free == temporary_slot);
     ext_put(); /* close the descriptor */
     check_released(0);
 
@@ -346,7 +361,9 @@ int main(void)
     /* RM did not confirm the free: the handle may still be live, so its slot is not reused. */
     new_offscreen_buffer();
     fail_free = 1;
+    temporary_slot = 1U + kms.fb_slot_ida.next;
     CHECK(export_to(47) == 0 && kms.fb_slot_ida.live == 1);
+    CHECK(kms.fb_slot_ida.allocated[temporary_slot]);
     return 0;
 }
 """
