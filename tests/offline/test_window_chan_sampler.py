@@ -74,7 +74,8 @@ int __wrap_close(int fd) {
 
 extern int __real_fflush(FILE *stream);
 int __wrap_fflush(FILE *stream) {
-    if (stream == stdout && env_int("FAIL_FFLUSH")) {
+    static int flushes = 0;
+    if (stream == stdout && ++flushes == env_int("FAIL_FFLUSH_AT")) {
         errno = EPIPE;
         return EOF;
     }
@@ -220,6 +221,11 @@ class WindowChanSamplerTests(unittest.TestCase):
         self.assertEqual(c["mmaps"], 1)
         self.assertEqual(c["munmaps"], 1)
 
+    def test_wide_domain_opens_resource(self) -> None:
+        res = self._run("10000:01:00.0", "1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("MOCK_PATH /sys/bus/pci/devices/10000:01:00.0/resource0", res.stderr.splitlines())
+
     def test_rejects_bad_bdf_duration_and_argc_without_opening_sysfs(self) -> None:
         bad_cases = (
             ("0000:01:00.0",),
@@ -229,6 +235,9 @@ class WindowChanSamplerTests(unittest.TestCase):
             ("", "1"),
             (":.", "1"),
             ("0000::01.0", "1"),
+            ("000:01:00.0", "1"),
+            ("100000000:01:00.0", "1"),
+            ("10000:01:20.0", "1"),
             ("0000:01:00.8", "1"),
             ("0000:01:20.0", "1"),
             ("0000:01:00.0a", "1"),
@@ -257,13 +266,17 @@ class WindowChanSamplerTests(unittest.TestCase):
         self.assertEqual(c["munmaps"], 0)
 
     def test_fflush_failure_exits_1_unmaps_and_closes_fd(self) -> None:
-        res = self._run("0000:01:00.0", "1", extra_env={"FAIL_FFLUSH": "1"})
-        self.assertEqual(res.returncode, 1)
-        c = self._counters(res.stderr)
-        self.assertEqual(c["opens"], 1)
-        self.assertEqual(c["closes"], 1)
-        self.assertEqual(c["mmaps"], 1)
-        self.assertEqual(c["munmaps"], 1)
+        # Three sample lines each trigger a flush before the final flush.
+        for fail_at, expected_lines in ((1, 1), (4, 3)):
+            with self.subTest(fail_at=fail_at):
+                res = self._run("0000:01:00.0", "1", extra_env={"FAIL_FFLUSH_AT": str(fail_at)})
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(len(res.stdout.splitlines()), expected_lines)
+                c = self._counters(res.stderr)
+                self.assertEqual(c["opens"], 1)
+                self.assertEqual(c["closes"], 1)
+                self.assertEqual(c["mmaps"], 1)
+                self.assertEqual(c["munmaps"], 1)
 
 
 if __name__ == "__main__":

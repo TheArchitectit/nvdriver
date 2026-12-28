@@ -18,28 +18,32 @@
 #define BAR_MAP_BYTES 0x700000UL
 #define WINS 4
 
-static int normalize_bdf(const char *s, char out[13])
+static int normalize_bdf(const char *s, char out[17])
 {
-	size_t i;
+	size_t i, domain;
+	const char *suffix;
 
-	if (!s || strlen(s) != 12 || s[4] != ':' || s[7] != ':' || s[10] != '.')
+	if (!s)
 		return 0;
-	for (i = 0; i < 12; i++) {
-		if (i == 4 || i == 7 || i == 10) {
-			out[i] = s[i];
-			continue;
-		}
-		if (!isxdigit((unsigned char)s[i]))
+	domain = strspn(s, "0123456789abcdefABCDEF");
+	if (domain < 4 || domain > 8)
+		return 0;
+	suffix = s + domain;
+	if (strlen(suffix) != 8 || suffix[0] != ':' || suffix[3] != ':' || suffix[6] != '.')
+		return 0;
+	for (i = 0; i < domain + 8; i++) {
+		if (i != domain && i != domain + 3 && i != domain + 6 &&
+		    !isxdigit((unsigned char)s[i]))
 			return 0;
 		out[i] = (char)tolower((unsigned char)s[i]);
 	}
-	out[12] = '\0';
-	return (out[8] == '0' || out[8] == '1') && out[11] >= '0' && out[11] <= '7';
+	out[i] = '\0';
+	return (suffix[4] == '0' || suffix[4] == '1') && suffix[7] >= '0' && suffix[7] <= '7';
 }
 
 int main(int argc, char **argv)
 {
-	char bdf[13];
+	char bdf[17];
 	char path[128];
 	struct timespec t0, t;
 	uint32_t last[WINS][2];
