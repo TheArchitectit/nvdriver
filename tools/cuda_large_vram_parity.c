@@ -465,7 +465,17 @@ int main(int argc, char **argv) {
     free(hGB);
     free(hGA);
     record_first_rc(&rc_teardown, cublasDestroy(bh), "cublasDestroy");
-    CHECK_CU(cuCtxSetCurrent(ctx));
+    int cufft3d_ok = 0;
+    uint32_t cufft3d_digest = 0;
+    int graph512_ok = 0;
+    uint32_t graph512_digest = 0;
+    {
+        CUresult rc_ctx_restore = cuCtxSetCurrent(ctx);
+        if (rc_ctx_restore != 0) {
+            record_first_rc(&rc_teardown, rc_ctx_restore, "cuCtxSetCurrent");
+            goto teardown_and_report;
+        }
+    }
 
     /* =========================================================================
      * Test 3: 64x64x64 3D C2C cufftPlan3d Forward + Inverse Round-Trip
@@ -507,7 +517,7 @@ int main(int argc, char **argv) {
     CHECK_LIB(cufftExecC2C(plan3, (void *)(uintptr_t)d_fft3, (void *)(uintptr_t)d_fft3, CUFFT_FORWARD));
     CHECK_CU(cuMemcpyDtoH(h3_fwd, d_fft3, F3_BYTES));
 
-    uint32_t cufft3d_digest = 2166136261u;
+    cufft3d_digest = 2166136261u;
     for (size_t i = 0; i < N3 * 2; i++) {
         uint32_t bits = 0;
         memcpy(&bits, &h3_fwd[i], 4);
@@ -517,7 +527,7 @@ int main(int argc, char **argv) {
     CHECK_LIB(cufftExecC2C(plan3, (void *)(uintptr_t)d_fft3, (void *)(uintptr_t)d_fft3, CUFFT_INVERSE));
     CHECK_CU(cuMemcpyDtoH(h3_inv, d_fft3, F3_BYTES));
 
-    int cufft3d_ok = 1;
+    cufft3d_ok = 1;
     const float inv_scale = 1.0f / (float)N3;
     for (size_t i = 0; i < N3 * 2; i++) {
         float diff = fabsf(h3_inv[i] * inv_scale - h3_in[i]);
@@ -613,8 +623,8 @@ int main(int argc, char **argv) {
     CHECK_CU(cuStreamSynchronize(stream));
     CHECK_CU(cuMemcpyDtoH(h_g_out, d_g0, G_BYTES));
 
-    int graph512_ok = 1;
-    uint32_t graph512_digest = 2166136261u;
+    graph512_ok = 1;
+    graph512_digest = 2166136261u;
     for (uint32_t i = 0; i < G_WORDS; i++) {
         uint32_t v = h_g0[i];
         for (uint32_t k = 0; k < 256; k++) {
@@ -638,6 +648,7 @@ int main(int argc, char **argv) {
     free(h_g_out);
     free(h_g0);
 
+teardown_and_report:
     record_first_rc(&rc_teardown, cuModuleUnload(mod), "cuModuleUnload");
     record_first_rc(&rc_teardown, cuCtxDestroy(ctx), "cuCtxDestroy");
     dlclose(cufft);

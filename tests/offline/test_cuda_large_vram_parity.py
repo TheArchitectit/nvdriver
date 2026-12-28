@@ -197,7 +197,10 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
     g_ctx_destroys++;
     return env_int("FAIL_CTX_DESTROY");
 }
-CUresult cuCtxSetCurrent(CUcontext ctx) { (void)ctx; return 0; }
+CUresult cuCtxSetCurrent(CUcontext ctx) {
+    (void)ctx;
+    return env_int("FAIL_CTX_SET_CURRENT");
+}
 CUresult cuCtxSynchronize(void) { return 0; }
 CUresult cuMemGetInfo_v2(size_t *free_b, size_t *total_b) {
     /* Report 2 GiB free so Test 1 takes the vram_4g_skipped path offline without 4.5 GiB RAM. */
@@ -463,7 +466,7 @@ def _build_probe(tmpdir: Path) -> Path:
     return exe
 
 
-@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "needs a C compiler")
 class CudaLargeVramParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -589,6 +592,30 @@ class CudaLargeVramParityTests(unittest.TestCase):
                 self.assertEqual(c["mods"], 1, c)
                 self.assertEqual(c["ctxs"], 1, c)
                 self.assertGreaterEqual(c["dlopen_cuda"], 1, c)
+                self.assertEqual(c["dlopen_cuda"], c["dlclose_cuda"], c)
+                self.assertEqual(c["dlopen_cublas"], 1, c)
+                self.assertEqual(c["dlclose_cublas"], 1, c)
+                self.assertEqual(c["dlopen_cufft"], 1, c)
+                self.assertEqual(c["dlclose_cufft"], 1, c)
+
+    def test_cublas_destroy_and_ctx_restore_failure_preserves_teardown_json(self) -> None:
+        for env, expected_rc in (
+            ({"FAIL_CUBLAS_DESTROY": "7", "FAIL_CTX_SET_CURRENT": "201"}, 7),
+            ({"FAIL_CTX_SET_CURRENT": "201"}, 201),
+        ):
+            with self.subTest(env=env):
+                res, data = self._run_probe(env)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertFalse(data["passed"])
+                self.assertEqual(data["rc_teardown"], expected_rc)
+                self.assertFalse(data["cufft3d_ok"])
+                self.assertFalse(data["graph512_ok"])
+                c = self._parse_counters(res.stderr)
+                self.assertEqual(c["mem_allocs"], c["mem_frees"], c)
+                self.assertEqual(c["cublas"], 1, c)
+                self.assertEqual(c["cufft"], 0, c)
+                self.assertEqual(c["mods"], 1, c)
+                self.assertEqual(c["ctxs"], 1, c)
                 self.assertEqual(c["dlopen_cuda"], c["dlclose_cuda"], c)
                 self.assertEqual(c["dlopen_cublas"], 1, c)
                 self.assertEqual(c["dlclose_cublas"], 1, c)
