@@ -98,8 +98,11 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                     if termination_grace:
                         with suppress(ProcessLookupError):
                             os.killpg(proc.pid, signal.SIGTERM)
-                            # Do not reap the leader before the final group signal.
-                            time.sleep(termination_grace)
+                            # Do not reap the leader before the final group signal;
+                            # an interrupt during the grace wait proceeds straight to
+                            # SIGKILL without replacing the original failure.
+                            with suppress(BaseException):
+                                time.sleep(termination_grace)
                 finally:
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
