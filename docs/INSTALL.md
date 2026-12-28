@@ -527,10 +527,18 @@ On current `master`, reproduce with the same `libcuda.so` and, for standalone
 `nvidia_rs`, confirm that `/dev/nvidia-uvm` reaches the built-in UVM device as
 described above. Record whether stock `nvidia_uvm` and the UVM bridge were loaded.
 
-If the failure persists, capture `strace -f -e trace=openat,ioctl` around the CUDA
-probe and the kernel log from the same attempt. Include the loaded `libcuda.so`
-path and version, the firmware version from the boot log, the commit, and the
-last failing RM or UVM operation. The return code alone cannot distinguish a
+Run the CUDA probe without tracing first. Keep its result and the kernel log
+from that attempt as the baseline. If the failure persists, repeat the probe
+with `strace -f -e trace=openat,ioctl` and save the kernel log for that run
+separately. As an unprivileged user, `strace -f` follows the setuid
+`nvidia-modprobe` helper that CUDA can invoke during UVM setup, including on
+the first start after boot. Tracing can prevent the helper from gaining root
+privileges. A helper or device-open failure seen only under tracing may be
+caused by the trace itself.
+
+Include the loaded `libcuda.so` path and version, the firmware version from the
+boot log, the commit, and the last failing RM or UVM operation, if known.
+The return code alone cannot distinguish a
 device-open failure from an RM or UVM initialization failure. In [#2447], the
 `0xc639` allocation failure appeared in only one of three runs that returned 3,
 and the tested revision predates the class support added in #1213.
