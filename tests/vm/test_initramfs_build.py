@@ -128,6 +128,14 @@ def _communicate_without_reap(proc, input_data, timeout, *, text_mode, encoding,
     return out, err
 
 
+class _TrackedPopen(subprocess.Popen):
+    """Record the Popen instance before spawning so BaseException cleanup can stop its group."""
+
+    def __init__(self, *args, _holder, **kwargs):
+        _holder.append(self)
+        super().__init__(*args, **kwargs)
+
+
 def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_output=False, **kwargs):
     """subprocess.run in a new process group; a timeout or an interrupt stops the whole group, not only its leader."""
     text_mode = bool(
@@ -142,26 +150,9 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
         kwargs["stdin"] = subprocess.PIPE
     if capture_output:
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
-    interrupted = []
-    prev_sigint = None
-    deferring_sigint = False
-    if threading.current_thread() is threading.main_thread():
-        prev_sigint = signal.getsignal(signal.SIGINT)
-        if callable(prev_sigint):
-            def _defer_sigint(signum, frame):
-                interrupted.append((signum, frame))
-
-            signal.signal(signal.SIGINT, _defer_sigint)
-            deferring_sigint = True
-    proc = None
+    launched = []
     try:
-        proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
-        if deferring_sigint:
-            signal.signal(signal.SIGINT, prev_sigint)
-            deferring_sigint = False
-        if interrupted:
-            signum, frame = interrupted[-1]
-            prev_sigint(signum, frame)
+        proc = _TrackedPopen(argv, start_new_session=True, _holder=launched, **kwargs)
         out, err = _communicate_without_reap(
             proc,
             input,
@@ -171,17 +162,18 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
             errors=errors,
         )
     except BaseException:
-        if deferring_sigint:
-            signal.signal(signal.SIGINT, prev_sigint)
-            deferring_sigint = False
-        if proc is not None:
+        proc = launched[0] if launched else None
+        if proc is not None and getattr(proc, "pid", None) is not None:
             stop_group(proc)
         raise
     finally:
-        if deferring_sigint:
-            signal.signal(signal.SIGINT, prev_sigint)
+        proc = launched[0] if launched else None
         if proc is not None:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
+            for stream in (
+                getattr(proc, "stdin", None),
+                getattr(proc, "stdout", None),
+                getattr(proc, "stderr", None),
+            ):
                 if stream is not None:
                     stream.close()
     result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
@@ -477,27 +469,42 @@ class ArchiveBuildTests(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
     def test_interrupt_during_popen_handoff_still_stops_group(self):
-        real_popen = subprocess.Popen
-        spawned = []
+        child_file = self.root / "handoff_child.pid"
+        real_execute_child = _TrackedPopen._execute_child
+        pids = []
 
-        def popen_with_sigint(*args, **kwargs):
-            proc = real_popen(*args, **kwargs)
-            spawned.append(proc.pid)
+        def execute_child_then_sigint(proc_self, *args, **kwargs):
+            real_execute_child(proc_self, *args, **kwargs)
+            deadline = time.monotonic() + 5.0
+            while not child_file.exists():
+                if time.monotonic() >= deadline:
+                    self.fail("descendant did not record its PID before handoff SIGINT")
+                time.sleep(0.01)
+            pids.append((proc_self.pid, int(child_file.read_text().strip())))
             os.kill(os.getpid(), signal.SIGINT)
-            return proc
 
         prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
             with (
-                mock.patch("subprocess.Popen", side_effect=popen_with_sigint),
+                mock.patch.object(_TrackedPopen, "_execute_child", execute_child_then_sigint),
                 mock.patch(f"{__name__}.TERM_GRACE", 0.5),
                 self.assertRaises(KeyboardInterrupt),
             ):
-                run(["/bin/sh", "-c", "sleep 60"], capture_output=True, timeout=10)
+                run(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        f"(trap '' TERM; exec sleep 60) & echo $! > '{child_file}.tmp' && mv '{child_file}.tmp' '{child_file}'; wait",
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
         finally:
             signal.signal(signal.SIGINT, prev_sigint)
-        self.assertEqual(len(spawned), 1)
-        self._assert_pid_stopped(spawned[0])
+        self.assertEqual(len(pids), 1)
+        leader_pid, child_pid = pids[0]
+        self._assert_pid_stopped(leader_pid)
+        self._assert_pid_stopped(child_pid)
 
     def test_unverified_module_preserves_previous_archive(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
