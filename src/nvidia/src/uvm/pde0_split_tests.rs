@@ -1144,4 +1144,3 @@ fn write_2m_into_existing_table_returns_has_table_and_preserves_table() {
     assert_eq!(m.pde, Some(0));
     assert_eq!(m.translate(4), Some(pte));
 }
-
