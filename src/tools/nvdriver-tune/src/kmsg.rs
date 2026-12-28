@@ -485,8 +485,7 @@ mod tests {
             );
         }
 
-        let no_detail =
-            "3,301,10001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=PGRAPH";
+        let no_detail = "3,301,10001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=PGRAPH";
         assert_eq!(
             parse_kmsg_line(no_detail).map(|e| e.kind),
             Some(FaultKind::HbmEccXid { xid: 48 })
@@ -506,8 +505,7 @@ mod tests {
             Some(FaultKind::SmFault { xid: 48 })
         );
 
-        let bare_pgraph =
-            "3,304,10004,-;NVRM: Xid (PCI:0000:81:00.0): 48, PGRAPH fatal exception";
+        let bare_pgraph = "3,304,10004,-;NVRM: Xid (PCI:0000:81:00.0): 48, PGRAPH fatal exception";
         assert_eq!(
             parse_kmsg_line(bare_pgraph).map(|e| e.kind),
             Some(FaultKind::SmFault { xid: 48 })
