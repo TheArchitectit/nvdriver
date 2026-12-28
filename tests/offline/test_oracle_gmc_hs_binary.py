@@ -38,17 +38,44 @@ descendant.wait(timeout=6)
             pid = pid_path.read_text()
             deadline = time.monotonic() + 1
             while time.monotonic() < deadline:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    break
                 status = subprocess.run(
                     ["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True, timeout=1,
                 )
-                if not status.stdout.strip() or status.stdout.strip().startswith("Z"):
+                if status.returncode == 0 and status.stdout.strip().startswith("Z"):
                     break
                 time.sleep(0.01)
             else:
                 self.fail(f"oracle descendant {pid} survived cancellation")
 
+    def test_sigterm_during_startup_reaps_child(self):
+        popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            self.child = popen(*args, **kwargs)
+            signal.raise_signal(signal.SIGTERM)
+            return self.child
+
+        with (
+            patch.object(subprocess, "Popen", side_effect=spawn),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            oracle._run_bounded([sys.executable, "-c", "import time; time.sleep(5)"], timeout=3)
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertIn(self.child.returncode, (-signal.SIGTERM, -signal.SIGKILL))
+
     def test_interruption_kills_group_before_propagating(self):
-        interrupt = KeyboardInterrupt()
+        self.assert_cleanup(KeyboardInterrupt())
+
+    def test_interrupt_during_grace_preserves_timeout(self):
+        with patch.object(time, "sleep", side_effect=KeyboardInterrupt) as sleep:
+            self.assert_cleanup(subprocess.TimeoutExpired(["gcc"], 120))
+        sleep.assert_called_once_with(0.25)
+
+    def assert_cleanup(self, interrupt):
         proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
         proc.communicate.side_effect = interrupt
         proc.poll.return_value = None
@@ -56,7 +83,7 @@ descendant.wait(timeout=6)
             patch.object(subprocess, "Popen", return_value=proc) as popen,
             patch.object(os, "waitid", create=True),
             patch.object(os, "killpg") as kill,
-            self.assertRaises(KeyboardInterrupt) as raised,
+            self.assertRaises(type(interrupt)) as raised,
         ):
             oracle._run_bounded(["gcc"], timeout=120)
         self.assertIs(raised.exception, interrupt)

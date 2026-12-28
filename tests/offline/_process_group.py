@@ -34,6 +34,29 @@ def termination_as_exit():
             signal.signal(signum, signal.SIG_DFL)
 
 
+@contextmanager
+def _defer_cancellation():
+    """Record the first cancellation without changing inherited signal masks."""
+    pending = []
+    handlers = {}
+
+    def record(signum, frame):
+        if not pending:
+            pending.append((handlers[signum], signum, frame))
+
+    try:
+        if current_thread() is main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    handlers[signum] = handler
+                    signal.signal(signum, record)
+        yield pending
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
 def _owns_group(proc, error):
     if proc.returncode is not None:
         return False
@@ -86,19 +109,24 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
             raise ValueError("stdout and stderr cannot be passed with capture_output")
         kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+    with _defer_cancellation() as pending:
+        proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
     try:
+        if pending:
+            handler, signum, frame = pending[0]
+            handler(signum, frame)
         stdout, stderr = _communicate(proc, input, timeout)
     except BaseException as error:
         # An unreaped leader pins the PGID, even if a descendant alone holds a pipe open.
         # Cleanup errors must not replace the communication failure.
-        with suppress(OSError):
+        with _defer_cancellation(), suppress(OSError):
             if _owns_group(proc, error):
                 if termination_grace:
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGTERM)
                         # Do not reap the leader before the final group signal.
-                        time.sleep(termination_grace)
+                        with suppress(KeyboardInterrupt, SystemExit):
+                            time.sleep(termination_grace)
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 with suppress(subprocess.TimeoutExpired):
