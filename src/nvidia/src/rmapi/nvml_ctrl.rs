@@ -7682,12 +7682,17 @@ fn prom_has_vpstates(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
     }
     let [version, header, base, rows, clock_bytes, clocks] =
         [0, 1, 2, 3, 4, 5].map(|i| u32::from(prom_u8(rd32, at + i)));
-    let min_header = match version {
-        0x20 => 0x0b,
-        0x21 => 0x17,
-        _ => return Some(false),
+    let valid_header = match version {
+        0x20 => crate::gpu::gv100_pmu_tables::vpstate_header_is_valid(
+            version as u8,
+            header as usize,
+            base as usize,
+            clock_bytes as usize,
+        ),
+        0x21 => header >= 0x17 && base != 0 && clock_bytes >= 4,
+        _ => false,
     };
-    if header < min_header || rows == 0 || base == 0 {
+    if !valid_header || rows == 0 {
         return Some(false);
     }
     if clocks == 0 {
@@ -7702,7 +7707,13 @@ fn prom_has_vpstates(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
         }
         if (1..=0x0f).contains(&prom_u8(rd32, entry)) {
             let last_clock = entry + base + clock_bytes * (clocks - 1);
-            return (last_clock <= PROM_BYTES - 4).then_some(true);
+            if last_clock > PROM_BYTES - 4 {
+                return None;
+            }
+            for clock in 0..clocks {
+                prom_u32(rd32, entry + base + clock_bytes * clock);
+            }
+            return Some(true);
         }
     }
     Some(false)
@@ -12256,6 +12267,11 @@ mod tests {
         let mut no_base = good.clone();
         no_base[2] = 0;
         assert_eq!(read(&image(&no_base), GP104), Some(false));
+        for size in 0..4 {
+            let mut short = good.clone();
+            short[4] = size;
+            assert_eq!(read(&image(&short), GP104), Some(false), "{size}");
+        }
         let mut no_clocks = good.clone();
         no_clocks[5] = 0;
         assert_eq!(read(&image(&no_clocks), GP104), None);
@@ -12269,7 +12285,8 @@ mod tests {
         assert_eq!(read(&prom, GP104), None);
         assert_eq!(read(&[0; 0x600], GP104), None);
         let prom = image(&good);
-        for at in [0x1b0, 0x338, 0x440, 0x44c] {
+        // Row metadata at 0x44c, then clock words spanning 0x44d..0x455.
+        for at in [0x1b0, 0x338, 0x440, 0x44c, 0x450, 0x454] {
             let mut rd = prom_reader(&prom);
             let answer =
                 read_prom_has_vpstates(GP104, |addr| (addr != PROM_BASE + at).then(|| rd(addr)));
