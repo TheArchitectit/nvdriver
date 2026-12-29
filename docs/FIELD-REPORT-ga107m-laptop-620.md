@@ -5,8 +5,8 @@ Status: **working on live silicon** for the production GSP path — first open,
 launch, a contained GPU fault with recovery in a fresh process, and eight
 concurrent CUDA contexts all verified on the part. One defect on the diagnostic
 ladder and one refused capability query are recorded below and are not worked
-around. Evidence categories are `[O]` (observed on live silicon) and `[A]` (read
-in the tree).
+around. Evidence categories are `[T]` (tested replacement driver on live
+silicon) and `[A]` (read in the tree).
 
 Written 2026-12-29 against `master` `b0a23bd3` (`b0a23bd39fa409ae6414cae826beab72da1cd141`).
 Host identifiers are redacted (hostname, GPU UUID, serial number, local paths,
@@ -27,7 +27,7 @@ PCI address).
 - **Userspace:** the 620.85.02 NVIDIA userspace (`libcuda` reports user-mode
   version 13.5) and the CUDA toolkit at the distribution's default prefix.
 
-## Boot policy that makes the part run the driver instead of the stock one `[O]`
+## Boot policy that makes the part run the driver instead of the stock one `[T]`
 
 - `/etc/modprobe.d/nvdriver.conf`: blacklist `nouveau` and the stock `nvidia`
   modules, `install` each of them to `/bin/false`, alias `char-major-195-*` to
@@ -42,7 +42,7 @@ The later `nvidia_rs` load could then not claim the part. Rebuilding the
 initramfs with the policy inside it fixed it; the boot log then shows the
 alternate module as the only NVIDIA module loaded, claiming the part.
 
-## Production GSP path `[O]`
+## Production GSP path `[T]`
 
 Load, then one open of `/dev/nvidia-rs-<bdf>`. The boot-time load logged:
 
@@ -73,7 +73,7 @@ ga10x: booter-unload: result, WPR2 lo, hi 0 1ffffe00 0 0
 | Memory | 4096 MiB |
 | Idle | 6 W, 42 °C, P0 |
 
-## CUDA `[O]`
+## CUDA `[T]`
 
 Two runs on the legacy device node:
 
@@ -105,7 +105,7 @@ possible cause of the crash, not an established one: the two launch paths
 differ, but no corrected binding or further test has isolated the crash to the
 binding yet.
 
-## Defect: diagnostic level 1 tears down uncleanly `[O]`
+## Defect: diagnostic level 1 tears down uncleanly `[T]`
 
 `ga10x_gsp=0 gsp_abi=620 bringup=1 runtime_engines=0` boots the forward path to
 its final milestone and then fails teardown:
@@ -147,7 +147,7 @@ inferred from that order, not recorded. A pack/release mismatch is excluded for
 the two compared packs only; for the loaded image it stays unproven until the
 loaded path and its release label are recorded.
 
-## Fault, reset and concurrency `[O]`
+## Fault, reset and concurrency `[T]`
 
 A kernel that writes through unmapped address `0x1000` is launched and the
 context synchronised:
@@ -164,10 +164,10 @@ NVRM: Xid (PCI:<bdf>): 31, ..., channel 0x00000009, intr 00000000. MMU Fault: EN
 nvidia_rs: ga10x: GSP-RM: RC triggered (engine, chid, type, fault address) 1 9 1f 1000
 ```
 
-Recovery: destroying the faulted context succeeds, but context creation in that
-process keeps returning the illegal-address status, including after a
-primary-context reset that itself returns success. A context created in a new
-process, with no device reset and no module reload, runs a correct kernel:
+Recovery: after destroying the faulted context, both attempts to create a
+context in the same process returned the illegal-address status. The second
+attempt followed a successful primary-context reset. A fresh process ran a
+correct kernel without a device reset or module reload:
 
 ```text
 ctxdestroy rc=0 (CUDA_SUCCESS)
@@ -177,10 +177,8 @@ fresh ctx after reset rc=700 (CUDA_ERROR_ILLEGAL_ADDRESS)
 postfault-process launch=0 sync=0 first=6.000000
 ```
 
-Fault recovery is therefore process-scoped: the context is poisoned for the
-process's lifetime, and the device is healthy for the next process. This was
-measured on this driver only; the stock driver was not loaded on the host during
-this testing, so parity with it is not claimed.
+These attempts do not establish whether a later retry in the original process
+would have succeeded. No stock-driver comparison was performed.
 
 Concurrency: eight threads, each with its own context, module, allocation,
 launch, synchronisation and per-element result check:
@@ -189,7 +187,7 @@ launch, synchronisation and per-element result check:
 concurrency: 8 contexts, failures=0
 ```
 
-## Refused capability query: NVENC `[O]`
+## Refused capability query: NVENC `[T]`
 
 An encode session open is refused by the RM. The software stack reports
 `OpenEncodeSessionEx failed: unsupported device (2)`, and the driver's route logs
@@ -205,7 +203,7 @@ nvidia_rs: rt ...[2174] RM_CONTROL cmd=0x801b01 status=0x5b size=16
 sequence, so this is a capability answer from the driver's route, not a missing
 engine.
 
-`[O]` The codec library's device query returned no device, so decode could not
+`[T]` The codec library's device query returned no device, so decode could not
 be tested. CUDA contexts and launches succeeded minutes apart, but those runs
 do not establish why the codec query failed.
 
