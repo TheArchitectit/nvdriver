@@ -203,13 +203,17 @@ nvidia_rs: rt ...[2174] RM_CONTROL cmd=0x801b01 status=0x5b size=16
 (`src/nvidia/src/gpu/gsp_pointer_controls.rs`) and `0x5b` is
 `NV_ERR_NOT_SUPPORTED`. The part's NVENC0 runlist is live in the bring-up
 sequence, so this is a capability answer from the driver's route, not a missing
-engine. The decode direction could not be measured: the codec library's own
-device query returns no device on this host while the same device serves
-contexts and launches minutes apart, so the decode probe is attributed to the
-harness.
+engine.
+
+`[O]` The codec library's device query returned no device, so decode could not
+be tested. CUDA contexts and launches succeeded minutes apart, but those runs
+do not establish why the codec query failed.
 
 ## Not tested
 
+- Production driver shutdown: the `booter-unload` lines above came from first
+  open, and `cleanup ok` refers to CUDA context cleanup. Neither records driver
+  shutdown. The teardown failure above was on the diagnostic path only.
 - Declared display features (`dpycbcr420`, `dpgsynccompatible`,
   `hdmi4k60rgb444`, `hdmigsynccompatible`): the part is display-less here.
 - `vdpaufeaturesetK` proper: VDPAU needs an X display; only the codec
@@ -225,7 +229,8 @@ harness.
 The board matches the wildcard catalogue row `10de:25a0:*:*` in
 `abi/hardware/product-matrix.json` — the entry is device-wide, not a
 subsystem-specific row for `1462:132a` — and it lists all five validation gates
-with every status `not_tested`. This report is evidence for all five on this board:
-probe/init/shutdown (production path clean, diagnostic path as above), the CUDA
-chain, fault/reset/concurrency, the declared features per the sections above,
-and the one platform available. No row is edited by this report.
+with every status `not_tested`. Coverage of probe/init/shutdown is partial:
+production probe and first open succeeded, production shutdown was not tested,
+and diagnostic teardown failed. The CUDA, fault, reset, concurrency and feature
+results above apply only to this board and platform. No row is edited by this
+report.
