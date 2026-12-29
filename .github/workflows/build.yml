@@ -73,7 +73,7 @@ jobs:
               sys.exit(0)
 
           proc = subprocess.run(
-              ["git", "diff", "--name-only", "-z", "HEAD^1", "HEAD"],
+              ["git", "diff", "--name-only", "-z", "--no-renames", "HEAD^1", "HEAD"],
               capture_output=True,
               check=False,
           )
@@ -93,8 +93,12 @@ jobs:
                   return False
               if "/" in path and not path.startswith("docs/"):
                   return False
-              # tests/offline/test_ioctl_capture.py validates docs/REPLAY_TESTING.md
-              if path == "docs/REPLAY_TESTING.md":
+              # Offline/integrity tests validate these docs directly.
+              if path in {
+                  "docs/REPLAY_TESTING.md",
+                  "docs/PARITY_LEDGER.md",
+                  "docs/OPERATION_INVENTORY_TRIAGE.md",
+              }:
                   return False
               return True
 
